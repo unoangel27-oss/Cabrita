@@ -407,6 +407,12 @@ fn free_port() -> u16 {
     port
 }
 
+/// Establece timeout de lectura/escritura en un `TcpStream`.
+fn set_timeout(stream: &TcpStream, dur: Duration) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(dur))?;
+    stream.set_write_timeout(Some(dur))
+}
+
 /// Envía una petición y devuelve la respuesta completa (estado, cabeceras y cuerpo).
 fn http_with(
     addr: &str,
@@ -415,7 +421,9 @@ fn http_with(
     body: Option<&str>,
     headers: &[(&str, &str)],
 ) -> String {
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = TcpStream::connect(addr)
+        .unwrap_or_else(|e| panic!("no se pudo conectar a {addr} para {method} {path}: {e}"));
+    set_timeout(&stream, Duration::from_secs(10)).expect("timeout de socket");
     let body = body.unwrap_or("");
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
@@ -426,10 +434,14 @@ fn http_with(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).unwrap();
-    stream.write_all(body.as_bytes()).unwrap();
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body.as_bytes()))
+        .unwrap_or_else(|e| panic!("fallo escribiendo {method} {path} en {addr}: {e}"));
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).unwrap();
+    stream
+        .read_to_string(&mut raw)
+        .unwrap_or_else(|e| panic!("fallo leyendo {method} {path} de {addr}: {e}"));
     raw
 }
 
@@ -443,21 +455,35 @@ fn http(addr: &str, method: &str, path: &str, body: Option<&str>) -> String {
 }
 
 /// Espera a que el servidor conteste `/health`.
-fn wait_for_server(addr: &str) {
+fn wait_for_server(child: &mut std::process::Child, addr: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        // Detectar si el proceso hijo murió antes de estar listo
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                eprintln!("ERROR: el servidor hijo terminó antes de responder ({status})");
+                return false;
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("AVISO: no se pudo consultar el estado del hijo: {e}"),
+        }
         if let Ok(mut stream) = TcpStream::connect(addr) {
+            let _ = set_timeout(&stream, Duration::from_secs(5));
             let _ = write!(
                 stream,
                 "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
             );
             let mut raw = String::new();
-            let _ = stream.read_to_string(&mut raw);
-            if raw.contains("200 OK") {
-                return;
+            if let Ok(n) = stream.read_to_string(&mut raw) {
+                if n > 0 && raw.contains("200 OK") {
+                    return true;
+                }
             }
         }
-        assert!(Instant::now() < deadline, "el servidor no arrancó");
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return false;
+        }
         thread::sleep(Duration::from_millis(50));
     }
 }
@@ -474,7 +500,7 @@ impl Drop for ServerGuard {
 fn cli_serve_openai_and_gui() {
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
         .args([
             "serve",
             fixture("tiny-olmoe-continue.ukj").to_str().unwrap(),
@@ -491,9 +517,10 @@ fn cli_serve_openai_and_gui() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    if !wait_for_server(&mut child, &addr) {
+        panic!("El servidor no arrancó a tiempo en {addr}");
+    }
     let _guard = ServerGuard(child);
-
-    wait_for_server(&addr);
 
     let status = http(&addr, "GET", "/api/status", None);
     assert!(status.contains("\"model\":\"tiny-olmoe-p8_p\""), "{status}");
@@ -527,7 +554,7 @@ fn cli_serve_multiple_models_and_unknown_model_404() {
     let alt = copy_fixture_with_model_id(dir.path(), "alt.ukj", "tiny-olmoe-p8_q");
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
         .args([
             "serve",
             fixture("tiny-olmoe-continue.ukj").to_str().unwrap(),
@@ -543,9 +570,10 @@ fn cli_serve_multiple_models_and_unknown_model_404() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    if !wait_for_server(&mut child, &addr) {
+        panic!("El servidor no arrancó a tiempo en {addr}");
+    }
     let _guard = ServerGuard(child);
-
-    wait_for_server(&addr);
 
     let status = http(&addr, "GET", "/api/status", None);
     let value: serde_json::Value = serde_json::from_str(&status).unwrap();
@@ -599,7 +627,7 @@ fn cli_serve_multiple_models_and_unknown_model_404() {
 fn cli_serve_requires_api_key_and_limits_cors() {
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
         .args([
             "serve",
             fixture("tiny-olmoe-continue.ukj").to_str().unwrap(),
@@ -612,13 +640,16 @@ fn cli_serve_requires_api_key_and_limits_cors() {
             "--api-key",
             "secreto-de-prueba",
             "--no-verify-payload",
+            "--no-memory",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    if !wait_for_server(&mut child, &addr) {
+        panic!("El servidor no arrancó a tiempo en {addr}");
+    }
     let _guard = ServerGuard(child);
-    wait_for_server(&addr);
 
     let key = ("Authorization", "Bearer secreto-de-prueba");
     // /v1/* sigue exigiendo clave.

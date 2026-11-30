@@ -142,12 +142,17 @@ needs no mingw runtime. `scripts/package_windows_cross.sh` downloads the
 mingw-w64 Debian packages into a local cache and links with the headers
 included in the crate, so it does not require root or distro packages.
 
-The GitHub Action (`.github/workflows/release.yml`) runs the tests on Linux,
-Windows and macOS (`macos-latest`, Apple Silicon), packages with
-`scripts/package_linux.sh`, `scripts/package_windows.ps1` and
-`scripts/package_macos.sh`; pushing a `v*` tag also publishes the AppImage,
-`cabrita.exe` and the macOS tarball to a GitHub Release (the Windows cross
-script is only for building the `.exe` from Linux by hand).
+The GitHub Action (`.github/workflows/release.yml`) runs the tests on Linux
+and Windows, packages with `scripts/package_linux.sh` and
+`scripts/package_windows.ps1`; pushing a `v*` tag also publishes the AppImage
+and `cabrita.exe` to a GitHub Release. The macOS job has been removed from the
+workflow due to lack of runners in this account; `.github/workflows/release.yml`
+no longer includes `macos` (it was cancelled every run without a macOS runner),
+and macOS binaries are not packaged or published.
+
+**Nota:** macOS no está disponible en esta cuenta de GitHub (no hay runners
+`macos-latest`). Si en el futuro se habilitan runners macOS, el workflow y los
+scripts de empaquetado pueden reincorporarse.
 
 > **Cross-compilación macOS desde Linux: no soportada.** El target Rust
 > `aarch64-apple-darwin` está instalado, pero no hay SDK Darwin. `cargo check`

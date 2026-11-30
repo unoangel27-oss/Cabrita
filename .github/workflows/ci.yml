@@ -18,7 +18,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS queda fuera: en esta cuenta los runners macOS no llegan a
+        # asignarse y GitHub cancela el job tras 15 min en cola. Se mantiene
+        # en release.yml para cuando haya runners disponibles.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

@@ -505,7 +505,7 @@ pub fn selftest() -> Result<(GpuInfo, Vec<SelftestRow>)> {
                 }
             }
         } else if qt == QuantType::F16 {
-            for chunk in bytes.chunks_exact_mut(2) {
+            for chunk in bytes.as_chunks_mut::<2>().0 {
                 let v = f16::from_f32(((chunk[0] as f32) - 128.0) / 128.0);
                 chunk.copy_from_slice(&v.to_bits().to_le_bytes());
             }

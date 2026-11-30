@@ -110,6 +110,22 @@ Tensor fields:
 
 `routes`, `operators` and `densities` are extensible tables. In Phase 0 the routes are automatic and provisional: `global` for what is not `blk.N.*`, and `capa.N` per block. They are marked with `auto: true` so that manual labeling replaces them.
 
+### Sharding v2
+
+A model can be distributed as N valid `.ukj` parts. Each part repeats the header but lists only its own tensors and adds:
+
+| Field | Meaning |
+|---|---|
+| `partes` | total number of parts (integer ≥ 1); absent or `1` means a single file |
+| `parte` | 1-based index of this part; required when `partes > 1`, and invalid without `partes` |
+
+Parts are named `{stem}.part{k}of{n}.ukj`. Tensor offsets are local to each part's payload, and every `continue parameter` group stays in one part so the runtime can reassemble the logical tensor. Opening part 1 discovers its siblings and merges their tensor lists, exposing the same tensors as the non-split file.
+
+```bash
+./bin/ukj-convert split out/model-p3_p.ukj 3 -o out/parts
+./target/release/cabrita chat out/parts/model-p3_p.part1of3.ukj --prompt hola
+```
+
 ## 2. `p_p` Quantization in the file
 
 `p_p` is **structural**: it splits each tensor into `p` contiguous subparameters. It does not change bits, blocks or values.
@@ -222,7 +238,7 @@ Three layers are validated:
 2. **Payload**: SHA-256 of the payload in the preamble.
 3. **File**: final SHA-256 over preamble + header + payload.
 
-In addition, the header is validated structurally: unique tensors, offsets within the payload and non-overlapping, contiguous subparameters that sum `nbytes`, coherent density, routes that cover all tensors exactly once, operators with valid name and default density.
+In addition, the header is validated structurally: unique tensors, offsets within the payload and non-overlapping, contiguous subparameters that sum `nbytes`, coherent density, `partes`/`parte` consistent with each other, routes that cover all tensors exactly once, operators with valid name and default density.
 
 A truncated file, with wrong magic, with altered header or payload is rejected with a concrete message; it never loads halfway. `cabrita inspect` validates header and trailer by default; `--deep` adds the payload. `cabrita chat` verifies payload and trailer by default; `--no-verify-payload` skips it with an explicit warning.
 
@@ -323,7 +339,9 @@ python3 scripts/check_full_conversions.py --gguf ../olmoe-q2_k.gguf \
   --backend vulkan --vulkan-cache-mb 4096
 ```
 
-`--subs-dir` changes the model root (by default `~/.cabrita/models`). `cabrita verify --quick` omits the payload SHA-256. `cabrita chat` uses mmap and dequantizes per block: there is no full model copy in RAM. `chat` trains the router with `--worlds` (by default it looks for `worlds/olmoe.json` or `../worlds/olmoe.json`) and masks the experts of the chosen world; if the text does not exceed the threshold, it warns and uses the base model. `--world` forces a world; `--mask-all` and `--no-renorm` are diagnostics. `--tics` activates the tic engine and `--log` writes `<model>.ops.jsonl`; `inspect --log` shows it. `--backend vulkan` is explicit and `--vulkan-cache-mb` limits the GPU weight cache. `cabrita world backup` copies the taxonomy with a SHA-256 manifest; `world restore` validates the backup and rolls back to `<worlds>/checkpoints` on failure; `world retrain` trains the linear router and writes `<worlds>.router.json`. `cabrita serve` exposes `/v1/models`, `/v1/chat/completions` and `/v1/completions` plus an embedded GUI at `/`; the GUI lists worlds, opens a world and deploys its expert ranges. HTTPS is enabled with `--tls-cert`/`--tls-key`, and `--api-key` protects `/v1/*` and `/api/*`.
+`--subs-dir` changes the model root (by default `~/.cabrita/models`). `cabrita verify --quick` omits the payload SHA-256. `cabrita chat` uses mmap and dequantizes per block: there is no full model copy in RAM. `chat` trains the router with `--worlds` (by default it looks for `worlds/olmoe.json` or `../worlds/olmoe.json`) and masks the experts of the chosen world; if the text does not exceed the threshold, it warns and uses the base model. `--world` forces a world; `--mask-all` and `--no-renorm` are diagnostics. `--tics` activates the tic engine and `--log` writes `<model>.ops.jsonl`; `inspect --log` shows it. `--backend vulkan` is explicit and `--vulkan-cache-mb` limits the GPU weight cache. `cabrita world backup` copies the taxonomy with a SHA-256 manifest; `world restore` validates the backup and rolls back to `<worlds>/checkpoints` on failure; `world retrain` trains the linear router and writes `<worlds>.router.json`. `cabrita serve` accepts one or more `.ukj` files; each model is loaded once, `/v1/models` lists them all and a request picks one by `model` (unknown names return 404). Each connection runs in its own thread and each model has a mutex, so different models answer concurrently and requests to the same model are serialized. It exposes `/v1/models`, `/v1/chat/completions` and `/v1/completions` plus an embedded GUI at `/`; the GUI lists worlds, opens a world and deploys its expert ranges. HTTPS is enabled with `--tls-cert`/`--tls-key`, and `--api-key` protects `/v1/*` and `/api/*`.
+
+**Multi-model acceptance (F2.2).** Scope: N `.ukj` files loaded once, one session per model; a request selects its model with `model`; an unknown name returns 404 with the available list; `/v1/models` and `/api/status.models` list every model; connections run concurrently and requests to the same model are serialized. Covered by `cli_serve_multiple_models_and_unknown_model_404` (two models, unknown-model 404, two simultaneous requests and a `/health` check afterwards). Out of scope: batch inference (one prompt per request) and sharing one GPU cache across models.
 
 ## 7. Real results (OLMoE q2_K)
 
@@ -528,17 +546,17 @@ Vulkan does not accelerate this OLMoE on Renoir: the bottleneck is the bandwidth
 
 ## 8. Interoperability and tests
 
-- `converter/tests/` (Python, `unittest`): 18 tests of densities, `p1_p`, `p3_p`, `p5_p`, roundtrip, header, `.subs`, rejection of invalid files, `--continue-irregular` and density re-splitting.
-- `rust/tests/ukj.rs`: 16 tests of parser, `inspect`, extraction, verification, repair, desync, truncation, world backup/restore/retrain, checkpoints, evaluation, OpenAI server/GUI and automatic routing of `chat` (world chosen, missing world and incomplete mode).
-- `rust/src/*` (26 tests): dequantization, matvec, tokenizer, RMSNorm, RoPE, sampler, router, route planes, tics/transitions, operator log, checkpoints, evaluation, embedded GUI and `continue parameter`.
+- `converter/tests/` (Python, `unittest`): 29 tests of densities, `p1_p`, `p3_p`, `p5_p`, roundtrip, header, `partes`/`parte`, `.subs`, rejection of invalid files, `--continue-irregular`, density re-splitting and splitting into parts.
+- `rust/tests/ukj.rs`: 22 tests of parser, `inspect`, extraction, verification, repair, desync, truncation, world backup/restore/retrain, checkpoints, evaluation, OpenAI server/GUI, multi-model serving with concurrent requests, automatic routing of `chat` (world chosen, missing world and incomplete mode) and split-model loading equal to the single file.
+- `rust/src/*` (36 tests): dequantization, matvec, tokenizer, RMSNorm, RoPE, sampler, router, route planes, tics/transitions, operator log, checkpoints, evaluation, embedded GUI, persistence and `continue parameter`.
 - Independent reference: `ref_olmoe.py` (numpy, without llama.cpp) compares the Rust engine logits tensor to tensor.
 - The `.subs` generated by Python is verified with Rust and vice versa; tested with the fixture and with real OLMoE.
 - Small fixtures: `rust/tests/fixtures/tiny.gguf`, `tiny.ukj`, `tiny.subs` and `out/tiny-olmoe-p8-continue.ukj` for reassembly.
 
 ## 9. Limits of this phase
 
-- The OpenAI-compatible HTTP API and the persistent memory `.mem` are left for later phases.
-- Vulkan uses a single device, no batching or multi-GPU. The weight cache has a cap (`--vulkan-cache-mb`, 4096 MB default); if a tensor does not fit, that tensor falls back to CPU.
+- The OpenAI-compatible HTTP API and the persistent memory `.mem` are implemented. There is no batch endpoint: each request carries one prompt. Several models are served at once; requests to the same model are serialized.
+- Vulkan uses a single device, no GPU batching or multi-GPU. The weight cache has a cap (`--vulkan-cache-mb`, 4096 MB default); if a tensor does not fit, that tensor falls back to CPU.
 - No requantization: `p_p` only splits; the bits are those of the GGUF.
 - The automatic routes of the `.ukj` remain per layer; the semantic taxonomy lives in `worlds/olmoe.json` and uses expert masks.
 - Tics use a 1 s window and default thresholds 2/s and 20/s; per-hardware calibration is still manual (`--tics-normal`, `--tics-anomalous`).

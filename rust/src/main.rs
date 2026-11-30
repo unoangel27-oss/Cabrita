@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 
 use cabrita::chat::{ChatSession, GenOptions, TurnMetrics};
 use cabrita::eval::{perplexity, qa, QaItem};
+use cabrita::memory;
 use cabrita::model::{rss_bytes, OlmoeModel};
 use cabrita::operators::{read_log, OperatorConfig, OperatorEvent, SessionLog, TicsTracker};
 use cabrita::router::{evaluate_holdout, Activation, ActivationPolicy, TinyRouter, WorldTaxonomy};
@@ -52,6 +53,8 @@ enum Command {
     Tics(TicsArgs),
     /// Diagnóstico del backend Vulkan
     Vulkan(VulkanArgs),
+    /// Memoria persistente (.mem) — F2.1 toji
+    Memory(MemoryArgs),
 }
 
 #[derive(Args)]
@@ -104,6 +107,12 @@ struct ChatArgs {
     /// System prompt inyectable
     #[arg(long)]
     system: Option<String>,
+    /// Archivo .mem para persistir estado entre turnos (por defecto ~/.cabrita/memory.mem)
+    #[arg(long)]
+    memory: Option<PathBuf>,
+    /// Desactiva la memoria persistente para esta sesión
+    #[arg(long)]
+    no_memory: bool,
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
     #[arg(long, default_value_t = 0.7)]
@@ -318,9 +327,54 @@ enum WorldCommand {
 }
 
 #[derive(Args)]
+struct MemoryArgs {
+    #[command(subcommand)]
+    command: MemoryCommand,
+}
+
+#[derive(Subcommand)]
+enum MemoryCommand {
+    /// Escribe una nota en la memoria persistente sin romper el contexto tradicional
+    Write {
+        /// Texto a recordar
+        #[arg(long)]
+        text: String,
+        /// Archivo .mem (por defecto ~/.cabrita/memory.mem)
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Muestra el contenido de la memoria
+    Show {
+        /// Archivo .mem (por defecto ~/.cabrita/memory.mem)
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Borra la memoria persistente
+    Clear {
+        /// Archivo .mem (por defecto ~/.cabrita/memory.mem)
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Muestra la ruta de memoria resuelta
+    Path {
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
 struct ServeArgs {
-    /// Modelo .ukj
-    file: PathBuf,
+    /// Uno o más modelos .ukj; el primero es el modelo por defecto
+    #[arg(required = true, num_args = 1..)]
+    models: Vec<PathBuf>,
     /// Dirección local de escucha
     #[arg(long, default_value = "127.0.0.1:8080")]
     addr: String,
@@ -341,6 +395,12 @@ struct ServeArgs {
     /// Omite la verificación SHA-256 al abrir
     #[arg(long)]
     no_verify_payload: bool,
+    /// Archivo .mem para persistir estado entre peticiones (por defecto ~/.cabrita/memory.mem)
+    #[arg(long)]
+    memory: Option<PathBuf>,
+    /// Desactiva la memoria persistente para esta sesión
+    #[arg(long)]
+    no_memory: bool,
 }
 
 #[derive(Args)]
@@ -601,7 +661,10 @@ fn cmd_verify(args: VerifyArgs) -> ExitCode {
         println!(
             "model_id: {} · {} tensores",
             ukj.header.model.id,
-            ukj.header.tensors.len()
+            report
+                .get("tensor_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(ukj.header.tensors.len() as u64)
         );
         println!("payload: {} bytes", ukj.container.payload_len);
         if args.quick {
@@ -756,7 +819,7 @@ fn gen_options(args: &ChatArgs) -> GenOptions {
 }
 
 fn open_session(
-    file: &PathBuf,
+    file: &Path,
     ctx: usize,
     system: Option<String>,
     verify_payload: bool,
@@ -787,7 +850,7 @@ impl LiveMeter {
 
     fn tick(&mut self) {
         self.count += 1;
-        if self.enabled && self.count % 8 == 0 {
+        if self.enabled && self.count.is_multiple_of(8) {
             let s = self.start.elapsed().as_secs_f64().max(1e-6);
             eprint!(
                 "\r[en vivo] {} tok · {:.2} tok/s",
@@ -867,6 +930,18 @@ impl ChatRouter {
     }
 }
 
+fn save_session_memory(session: &ChatSession, memory_path: Option<&Path>) {
+    let Some(path) = memory_path else {
+        return;
+    };
+    if let Err(e) = memory::save_chat(path, session.system(), session.messages()) {
+        eprintln!(
+            "aviso: no se pudo guardar la memoria {}: {e}",
+            path.display()
+        );
+    }
+}
+
 fn print_activation(activation: &Activation, experts: usize) {
     if activation.incomplete {
         eprintln!(
@@ -897,6 +972,38 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let memory_path = if args.no_memory {
+        None
+    } else {
+        match memory::resolve_path(args.memory.as_deref()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("aviso: no se pudo resolver la ruta de memoria: {e}");
+                None
+            }
+        }
+    };
+    if let Some(path) = &memory_path {
+        match memory::load_optional(path) {
+            Ok(state) if !state.is_empty() => {
+                let system = args.system.clone().or(state.system.clone());
+                session.restore_memory(state.messages.clone(), system);
+                eprintln!(
+                    "memoria: {} · {} mensajes · {} notas",
+                    path.display(),
+                    state.messages.len(),
+                    state.notes.len()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "aviso: no se pudo cargar la memoria {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
     if args.backend == "vulkan" {
         match session.model.enable_vulkan(args.vulkan_cache_mb) {
             Ok(info) => eprintln!(
@@ -1055,6 +1162,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
                         );
                     }
                 }
+                save_session_memory(&session, memory_path.as_deref());
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -1070,6 +1178,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
             args.no_metrics,
             operator_log.as_deref(),
             router.as_ref(),
+            memory_path.as_deref(),
         )
     }
 }
@@ -1081,6 +1190,7 @@ fn repl(
     no_metrics: bool,
     operator_log: Option<&Path>,
     router: Option<&ChatRouter>,
+    memory_path: Option<&Path>,
 ) -> ExitCode {
     println!("Cabrita · escribe /exit para salir, /reset para reiniciar, /system <texto>");
     let stdin = io::stdin();
@@ -1105,6 +1215,7 @@ fn repl(
         }
         if line == "/reset" {
             session.reset();
+            save_session_memory(session, memory_path);
             println!("sesión reiniciada");
             continue;
         }
@@ -1154,6 +1265,7 @@ fn repl(
                 } else if !no_metrics {
                     eprintln!("{}", format_metrics(&metrics));
                 }
+                save_session_memory(session, memory_path);
             }
             Err(e) => {
                 eprintln!("\nerror: {e}");
@@ -1459,7 +1571,7 @@ fn cmd_vulkan(args: VulkanArgs) -> ExitCode {
 
 fn cmd_serve(args: ServeArgs) -> ExitCode {
     let opts = ServeOptions {
-        model: args.file,
+        models: args.models,
         addr: args.addr,
         ctx: args.ctx,
         worlds: args.worlds,
@@ -1467,6 +1579,8 @@ fn cmd_serve(args: ServeArgs) -> ExitCode {
         verify_payload: !args.no_verify_payload,
         tls_cert: args.tls_cert,
         tls_key: args.tls_key,
+        memory: args.memory,
+        no_memory: args.no_memory,
     };
     match serve(opts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1668,6 +1782,115 @@ fn cmd_world(args: WorldArgs) -> ExitCode {
     }
 }
 
+fn cmd_memory(args: MemoryArgs) -> ExitCode {
+    match args.command {
+        MemoryCommand::Write { text, memory, json } => {
+            let path = match memory::resolve_path(memory.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let state = match memory::write_text(&path, &text) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "notes": state.notes.len(),
+                    "messages": state.messages.len(),
+                    "updated_at": state.updated_at,
+                }));
+            } else {
+                println!(
+                    "memoria: {} · {} notas · {} mensajes",
+                    path.display(),
+                    state.notes.len(),
+                    state.messages.len()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        MemoryCommand::Show { memory, json } => {
+            let path = match memory::resolve_path(memory.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match memory::load_optional(&path) {
+                Ok(state) => {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "path": path.display().to_string(),
+                            "exists": path.exists(),
+                            "updated_at": state.updated_at,
+                            "messages": state.messages.len(),
+                            "notes": state.notes.len(),
+                            "system": state.system,
+                        }));
+                    } else if !path.exists() {
+                        println!("memoria: {} (no existe)", path.display());
+                    } else {
+                        println!(
+                            "{}",
+                            memory::inspect(&path).unwrap_or_else(|e| format!("error: {e}"))
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        MemoryCommand::Clear { memory, json } => {
+            let path = match memory::resolve_path(memory.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Err(e) = memory::clear(&path) {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            if json {
+                print_json(
+                    &serde_json::json!({"ok": true, "path": path.display().to_string(), "cleared": true}),
+                );
+            } else {
+                println!("memoria borrada: {}", path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        MemoryCommand::Path { memory, json } => {
+            let path = match memory::resolve_path(memory.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if json {
+                print_json(&serde_json::json!({"path": path.display().to_string()}));
+            } else {
+                println!("{}", path.display());
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
 fn cmd_route(args: RouteArgs) -> ExitCode {
     let taxonomy = match WorldTaxonomy::load(&args.worlds) {
         Ok(t) => t,
@@ -1720,7 +1943,7 @@ fn cmd_route(args: RouteArgs) -> ExitCode {
             let plan = match build_plan(
                 &taxonomy,
                 &act,
-                &model.ukj.header.routes,
+                model.routes(),
                 model.tensor_infos(),
                 model.config().experts,
                 full_bytes,
@@ -1883,6 +2106,7 @@ fn main() -> ExitCode {
         Command::Bench(args) => cmd_bench(args),
         Command::Route(args) => cmd_route(args),
         Command::World(args) => cmd_world(args),
+        Command::Memory(args) => cmd_memory(args),
         Command::Eval(args) => cmd_eval(args),
         Command::Serve(args) => cmd_serve(args),
         Command::Tics(args) => cmd_tics(args),

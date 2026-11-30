@@ -19,6 +19,12 @@ pub struct Header {
     pub version: u32,
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Número total de partes cuando el modelo está repartido. Ausente o 1 = fichero único.
+    #[serde(default)]
+    pub partes: Option<u32>,
+    /// Índice 1-based de esta parte. Ausente o 1 cuando partes es 1.
+    #[serde(default)]
+    pub parte: Option<u32>,
     #[serde(default)]
     pub generator: Option<String>,
     #[serde(default)]
@@ -175,6 +181,29 @@ pub fn validate_header(header: &Header, payload_len: u64) -> Result<()> {
             header.version
         )));
     }
+    if let Some(partes) = header.partes {
+        if partes < 1 {
+            return Err(Error::new("el campo 'partes' debe ser un entero >= 1"));
+        }
+        if let Some(parte) = header.parte {
+            if parte < 1 || parte > partes {
+                return Err(Error::new(format!(
+                    "el campo 'parte' debe estar entre 1 y {partes}"
+                )));
+            }
+            if partes == 1 && parte != 1 {
+                return Err(Error::new(
+                    "el campo 'parte' debe ser 1 cuando 'partes' es 1",
+                ));
+            }
+        } else if partes != 1 {
+            return Err(Error::new(
+                "la cabecera declara 'partes' pero falta 'parte'",
+            ));
+        }
+    } else if header.parte.is_some() {
+        return Err(Error::new("la cabecera declara 'parte' pero no 'partes'"));
+    }
     if header.tensors.is_empty() {
         return Err(Error::new("la cabecera no contiene tensores"));
     }
@@ -209,6 +238,7 @@ pub fn validate_header(header: &Header, payload_len: u64) -> Result<()> {
         }
         intervals.push((t.offset, end, t.name.as_str()));
 
+        // Los subparámetros deben ser contiguos y sumar el tensor completo.
         if t.subs.is_empty() {
             return Err(Error::new(format!(
                 "tensor '{}': sin subparámetros",

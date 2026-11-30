@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import struct
@@ -7,8 +8,8 @@ import tempfile
 import unittest
 
 from ukj_convert.container import open_subs, open_ukj
-from ukj_convert.convert import convert_gguf
-from ukj_convert.format import UkjError, parse_density, plan_subs
+from ukj_convert.convert import convert_gguf, split_ukj
+from ukj_convert.format import UkjError, parse_density, plan_subs, validate_header
 from ukj_convert.gguf import GGUFReader
 from ukj_convert.subs import ensure_subs, extract_subs, subs_path_for, verify_subs
 
@@ -266,6 +267,118 @@ class TestInvalid(Base):
             f.write(b"NOPE")
         with self.assertRaises(UkjError):
             open_ukj(out)
+
+
+class TestPartes(Base):
+    def header(self) -> dict:
+        out, _ = self.convert("p1_p")
+        return open_ukj(out).header
+
+    def test_valid_partes(self) -> None:
+        base = self.header()
+        for partes, parte in [(3, 2), (1, 1), (1, None)]:
+            header = dict(base)
+            header["partes"] = partes
+            if parte is None:
+                header.pop("parte", None)
+            else:
+                header["parte"] = parte
+            validate_header(header)
+
+    def test_invalid_partes(self) -> None:
+        base = self.header()
+        cases = [(0, None), (3, None), (3, 0), (3, 4), (None, 1), (1, 2)]
+        for partes, parte in cases:
+            header = dict(base)
+            if partes is None:
+                header.pop("partes", None)
+            else:
+                header["partes"] = partes
+            if parte is None:
+                header.pop("parte", None)
+            else:
+                header["parte"] = parte
+            with self.assertRaises(UkjError, msg=f"partes={partes} parte={parte}"):
+                validate_header(header)
+
+
+class TestSplit(Base):
+    def test_split_ukj_parts_are_valid(self) -> None:
+        out, _ = self.convert("p1_p")
+        original = open_ukj(out)
+        paths = split_ukj(out, 3, output_dir=os.path.join(self.tmp, "parts"))
+        self.assertEqual(len(paths), 3)
+        seen: set[str] = set()
+        for k, path in enumerate(paths, start=1):
+            self.assertTrue(path.endswith(f".part{k}of3.ukj"), path)
+            part = open_ukj(path, verify_payload=True)
+            self.assertEqual(part.header["partes"], 3)
+            self.assertEqual(part.header["parte"], k)
+            names = {t["name"] for t in part.header["tensors"]}
+            self.assertFalse(seen & names, f"tensor repetido en la parte {k}")
+            seen |= names
+        expected = {t["name"] for t in original.header["tensors"]}
+        self.assertEqual(seen, expected)
+
+    def test_split_cli(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        from ukj_convert.cli import main
+
+        out, _ = self.convert("p1_p")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["split", out, "2", "-o", os.path.join(self.tmp, "cli"), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(buf.getvalue())["parts"]), 2)
+
+    def test_split_keeps_continued_groups_together(self) -> None:
+        out = os.path.join(self.tmp, "tiny-continue.ukj")
+        convert_gguf(
+            self.gguf,
+            out,
+            density="p3_p",
+            continue_irregular=True,
+            subs_dir=self.subs_dir,
+            force=True,
+        )
+        paths = split_ukj(out, 2, output_dir=os.path.join(self.tmp, "parts"))
+        fragments = 0
+        for path in paths:
+            part = open_ukj(path, verify_payload=True)
+            groups: dict[str, list[dict]] = {}
+            for t in part.header["tensors"]:
+                base = t.get("continued_from")
+                if base:
+                    groups.setdefault(base, []).append(t)
+            for base, frags in groups.items():
+                expected = min(int(t["offset"]) for t in frags)
+                for t in sorted(frags, key=lambda x: int(x["offset"])):
+                    self.assertEqual(int(t["offset"]), expected, f"{base} no contiguo")
+                    expected += int(t["nbytes"])
+                fragments += len(frags)
+
+    def test_split_rejects_more_parts_than_units(self) -> None:
+        out, _ = self.convert("p1_p")
+        # tiny fixture tiene 3 tensores (3 unidades sin continued)
+        with self.assertRaises(ValueError) as ctx:
+            split_ukj(out, 4, output_dir=os.path.join(self.tmp, "parts-too-many"))
+        self.assertIn("supera el número de grupos de tensores", str(ctx.exception))
+
+    def test_split_accepts_parts_equal_to_units(self) -> None:
+        out, _ = self.convert("p1_p")
+        # exactamente en el límite debe funcionar (3 tensores = 3 unidades)
+        paths = split_ukj(out, 3, output_dir=os.path.join(self.tmp, "parts-boundary"))
+        self.assertEqual(len(paths), 3)
+        seen: set[str] = set()
+        for k, p in enumerate(paths, start=1):
+            part = open_ukj(p, verify_payload=True)
+            self.assertEqual(part.header["parte"], k)
+            self.assertGreaterEqual(len(part.header["tensors"]), 1)
+            seen.update(t["name"] for t in part.header["tensors"])
+        original = open_ukj(out)
+        self.assertEqual(seen, {t["name"] for t in original.header["tensors"]})
 
 
 if __name__ == "__main__":

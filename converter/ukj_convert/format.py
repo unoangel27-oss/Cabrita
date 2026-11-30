@@ -364,6 +364,21 @@ def validate_header(header: Dict[str, Any], payload_len: int | None = None) -> N
         parse_density(str(densities["default"]))
     except ValueError as exc:
         raise UkjError(str(exc)) from exc
+    # Validación del campo "partes" para sharding v2
+    partes = header.get("partes")
+    parte = header.get("parte")
+    if partes is not None:
+        if not isinstance(partes, int) or partes < 1:
+            raise UkjError("el campo 'partes' debe ser un entero >= 1")
+        if partes > 1:
+            if not isinstance(parte, int) or parte < 1 or parte > partes:
+                raise UkjError(
+                    f"el campo 'parte' ({parte!r}) debe ser un entero entre 1 y {partes}"
+                )
+        elif parte is not None and parte != 1:
+            raise UkjError("el campo 'parte' debe ser 1 cuando 'partes' es 1")
+    elif parte is not None:
+        raise UkjError("la cabecera declara 'parte' pero no 'partes'")
 
 
 def read_exact(f, n: int) -> bytes:

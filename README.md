@@ -101,6 +101,10 @@ deleting `.subs`. Operator logs default to `<model>.ops.jsonl`.
 ./target/release/cabrita serve ../out/model-p1_p.ukj \
   --addr 127.0.0.1:8080 --ctx 512 --worlds ../worlds/olmoe.json
 
+# Several models at once: the first is the default, pick another with "model"
+./target/release/cabrita serve ../out/model-p1_p.ukj ../out/model-p8_p.ukj \
+  --addr 127.0.0.1:8080 --ctx 512
+
 # HTTPS with a local certificate
 ./target/release/cabrita serve ../out/model-p1_p.ukj \
   --addr 127.0.0.1:8443 --tls-cert cert.pem --tls-key key.pem
@@ -118,9 +122,10 @@ worlds: it lists the taxonomy, opens a world and deploys its expert ranges.
 > to the API. The default bind address is `127.0.0.1` (local only): keep it
 > that way unless you really need remote access.
 >
-> The server is single-threaded and serves one connection at a time; each
-> socket has a 30 s read/write timeout so an idle or stalled client cannot block
-> the GUI and the API. For concurrent clients, run several instances.
+> Each connection runs in its own thread and each model has a mutex: different
+> models answer concurrently, while requests to the same model are serialized.
+> Each socket has a 30 s read/write timeout so an idle or stalled client cannot
+> block the rest. There is no batch endpoint (one prompt per request).
 
 ### Distribution
 
@@ -128,17 +133,30 @@ worlds: it lists the taxonomy, opens a world and deploys its expert ranges.
 bash scripts/package_linux.sh          # dist/Cabrita-<version>-x86_64.AppImage
 bash scripts/package_windows_cross.sh  # dist/cabrita.exe, cross-built on Linux
 powershell -File scripts/package_windows.ps1  # native build on Windows
+bash scripts/package_macos.sh          # dist/Cabrita-<version>-<arch>-apple-darwin.tar.gz (run on macOS)
 ```
 
 The AppImage bundles the binary, desktop entry and icon; the `.exe` imports only
 Windows system DLLs (`kernel32`, `msvcrt`, `user32`, `d3dcompiler_47`…), so it
 needs no mingw runtime. `scripts/package_windows_cross.sh` downloads the
-mingw-w64 Debian packages into `$HOME/.cache/cabrita-mingw` (no `sudo`) and
-`MINGW_PREFIX` reuses an existing cache. The `release` GitHub workflow builds
-the AppImage on Linux with `scripts/package_linux.sh` and the `.exe` on Windows
-with `scripts/package_windows.ps1`; pushing a `v*` tag also publishes both files
-to a GitHub Release (the cross script is only for building the `.exe` from
-Linux by hand).
+mingw-w64 Debian packages into a local cache and links with the headers
+included in the crate, so it does not require root or distro packages.
+
+The GitHub Action (`.github/workflows/release.yml`) runs the tests on Linux,
+Windows and macOS (`macos-latest`, Apple Silicon), packages with
+`scripts/package_linux.sh`, `scripts/package_windows.ps1` and
+`scripts/package_macos.sh`; pushing a `v*` tag also publishes the AppImage,
+`cabrita.exe` and the macOS tarball to a GitHub Release (the Windows cross
+script is only for building the `.exe` from Linux by hand).
+
+> **Cross-compilación macOS desde Linux: no soportada.** El target Rust
+> `aarch64-apple-darwin` está instalado, pero no hay SDK Darwin. `cargo check`
+> falla en `ring v0.17.14` porque `cc-rs` invoca el `cc` del host con flags
+> macOS (`-arch arm64 -mmacosx-version-min=...`). Con `zig 0.17.1` +
+> `cargo-zigbuild 0.24.1` (probado el 29-11-2026) se compilan todas las
+> dependencias, pero el enlace falla por falta de los stubs de `Metal`,
+> `QuartzCore`, `CoreGraphics`, `CoreFoundation` y `libobjc`; no se generó
+> binario. Ruta soportada: macOS real o el job `macos-latest` de CI.
 
 ### Vulkan
 
@@ -219,8 +237,7 @@ F32/F16/Q2_K/Q3_K/Q6_K against CPU with a maximum relative difference of
   `serve --help` verified) and `dist/cabrita.exe` (21 MB, PE32+ that imports only
   Windows system DLLs), built with `scripts/package_linux.sh` and
   `scripts/package_windows_cross.sh` (mingw-w64 extracted from Debian packages,
-  no `sudo`). `scripts/package_windows.ps1` and `.github/workflows/release.yml`
-  build it natively on Windows.
+  no `sudo`). `.github/workflows/release.yml` builds it natively on Windows.
 - **`dist/cabrita.exe` was never executed.** The machine has neither Windows nor
   Wine, so the `.exe` is validated only as a binary: PE32+ header, architecture
   and imported DLLs. Nobody has run it or its GUI/API on Windows.

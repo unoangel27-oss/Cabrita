@@ -151,11 +151,14 @@ pub struct TensorInfo {
     pub qt: QuantType,
     pub rows: usize,
     pub cols: usize,
+    /// Offset relativo al inicio del payload de la parte que contiene este tensor.
     pub offset: u64,
     pub nbytes: u64,
     pub route: Option<String>,
     pub density: Option<String>,
     pub subs: Vec<SubRange>,
+    /// Índice de la parte (0-based) dentro de `OlmoeModel::parts`.
+    pub part: usize,
 }
 
 impl TensorInfo {
@@ -184,12 +187,19 @@ impl TensorInfo {
     }
 }
 
+/// Un segmento mapeado del modelo (un .ukj o una parte de un sharding).
+pub struct PartData {
+    pub mmap: Mmap,
+    pub payload_offset: usize,
+    pub payload_len: u64,
+}
+
 pub struct OlmoeModel {
     pub ukj: UkjFile,
-    mmap: Mmap,
-    payload_offset: usize,
+    parts: Vec<PartData>,
     cfg: OlmoeConfig,
     tensors: HashMap<String, TensorInfo>,
+    routes: Vec<crate::format::Route>,
     /// Tensores lógicos reensamblados desde cortes de `continue parameter`.
     logical: HashMap<String, TensorInfo>,
     pub tokenizer: Tokenizer,
@@ -199,8 +209,11 @@ pub struct OlmoeModel {
     /// la escala que OLMoE no renormaliza.
     renormalize_moe: bool,
     /// Contadores de uso por capa y experto (diagnóstico del router real).
-    usage: std::cell::RefCell<Option<Vec<[u64; 64]>>>,
-    /// Tics y operador stop-subparameter (opcional).
+    usage: RefCell<Option<Vec<[u64; 64]>>>,
+    /// Temperatura aplicada al router MoE (solo efecto en selección de expertos).
+    /// 1.0 = sin cambio; <1 afila, >1 suaviza.
+    expert_temp: f32,
+    /// Seguimiento TICS (opcional).
     tics: RefCell<Option<TicsTracker>>,
     operator_log: RefCell<Option<SessionLog>>,
     tics_actions: Cell<u64>,
@@ -224,109 +237,190 @@ impl OlmoeModel {
         verify_payload: bool,
         verify_trailer: bool,
     ) -> Result<Self> {
-        let ukj = UkjFile::open(path, verify_payload, verify_trailer)?;
-        let cfg = OlmoeConfig::from_header(&ukj.header)?;
-        let tokenizer = Tokenizer::from_header(&ukj.header)?;
-        let file = File::open(path)
-            .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", path.display())))?;
-        let mmap = unsafe {
-            MmapOptions::new()
-                .map(&file)
-                .map_err(|e| Error::new(format!("no se puede mapear {}: {e}", path.display())))?
-        };
-        let payload_offset = ukj.container.payload_offset as usize;
-        if payload_offset + ukj.container.payload_len as usize > mmap.len() {
-            return Err(Error::new("el payload declarado excede el archivo mapeado"));
+        let primary = UkjFile::open(path, verify_payload, verify_trailer)?;
+        let total_parts = primary.header.partes.unwrap_or(1);
+
+        if total_parts < 1 {
+            return Err(Error::new("el campo 'partes' debe ser un entero >= 1"));
         }
 
-        let mut tensors = HashMap::with_capacity(ukj.header.tensors.len());
-        // Cortes de `continue parameter`: (nombre base, entrada física).
-        let mut continued: HashMap<String, Vec<(u64, u64, String)>> = HashMap::new();
-        for t in &ukj.header.tensors {
-            let cols = t.dims.first().copied().unwrap_or(0) as usize;
-            let rows = if t.dims.len() <= 1 {
-                1
-            } else {
-                t.dims[1..].iter().product::<u64>() as usize
-            };
-            let qt = QuantType::from_ggml(t.ggml_type)?;
-            if t.continued_from.is_none() {
-                let expect = qt
-                    .row_bytes(cols)?
-                    .checked_mul(rows)
-                    .ok_or_else(|| Error::new(format!("tensor '{}': tamaño desbordado", t.name)))?;
-                if expect != t.nbytes as usize {
+        let part_paths = if total_parts > 1 {
+            crate::reader::discover_part_paths(path, total_parts)?
+        } else {
+            vec![path.to_path_buf()]
+        };
+
+        let mut part_files: Vec<UkjFile> = Vec::with_capacity(part_paths.len());
+        for (pi, pp) in part_paths.iter().enumerate() {
+            let mut ukj_part = UkjFile::open(pp, verify_payload, verify_trailer)?;
+            let expected_parte = (pi + 1) as u32;
+            if total_parts == 1 {
+                // Compatibilidad legacy mono-fichero v1: parte ausente => 1.
+                if ukj_part.header.parte.is_none() {
+                    ukj_part.header.parte = Some(1);
+                } else if ukj_part.header.parte != Some(1) {
                     return Err(Error::new(format!(
-                        "tensor '{}': {} bytes no coinciden con {rows}x{cols} ({expect})",
-                        t.name, t.nbytes
+                        "parte {} declara parte={:?}; se esperaba 1",
+                        pp.display(),
+                        ukj_part.header.parte
                     )));
                 }
-                if let Some(declared) = t.rows {
-                    if declared as usize != rows && t.dims.len() > 1 {
+            } else {
+                match ukj_part.header.parte {
+                    Some(p) if p == expected_parte => {}
+                    Some(p) => {
                         return Err(Error::new(format!(
-                            "tensor '{}': rows={declared} no coincide con las dimensiones ({rows})",
-                            t.name
+                            "parte {} declara parte={}; se esperaba {expected_parte}",
+                            pp.display(),
+                            p
+                        )));
+                    }
+                    None => {
+                        return Err(Error::new(format!(
+                            "parte {} no declara 'parte'; en multi-parte se exige secuencia 1..={total_parts}",
+                            pp.display()
                         )));
                     }
                 }
-            } else if let Some(declared) = t.rows {
-                let expect = qt
-                    .row_bytes(cols)?
-                    .checked_mul(declared as usize)
-                    .ok_or_else(|| Error::new(format!("tensor '{}': tamaño desbordado", t.name)))?;
-                if expect != t.nbytes as usize {
+                if ukj_part.header.partes != Some(total_parts) {
                     return Err(Error::new(format!(
-                        "corte '{}': {} bytes no coinciden con {declared}x{cols} ({expect})",
-                        t.name, t.nbytes
+                        "parte {} declara partes={:?}; se esperaba {total_parts}",
+                        pp.display(),
+                        ukj_part.header.partes
                     )));
                 }
             }
-            let subs = t
-                .subs
-                .iter()
-                .map(|s| SubRange {
-                    index: s.index,
-                    row_start: s.row_start,
-                    row_count: s.row_count,
-                    byte_offset: s.byte_offset,
-                    nbytes: s.nbytes,
-                })
-                .collect();
-            if let Some(base) = &t.continued_from {
-                continued.entry(base.clone()).or_default().push((
-                    t.offset,
-                    t.nbytes,
-                    t.name.clone(),
-                ));
+
+            if ukj_part.header.format != primary.header.format
+                || ukj_part.header.version != primary.header.version
+            {
+                return Err(Error::new(format!(
+                    "parte {} tiene formato/versión distinto al primario",
+                    pp.display()
+                )));
             }
-            tensors.insert(
-                t.name.clone(),
-                TensorInfo {
-                    name: t.name.clone(),
-                    qt,
-                    rows,
-                    cols,
-                    offset: t.offset,
-                    nbytes: t.nbytes,
-                    route: t.route.clone(),
-                    density: t.density.clone(),
-                    subs,
-                },
-            );
+            if ukj_part.header.model.id != primary.header.model.id {
+                return Err(Error::new(format!(
+                    "parte {} pertenece al modelo '{}' y no a '{}'",
+                    pp.display(),
+                    ukj_part.header.model.id,
+                    primary.header.model.id
+                )));
+            }
+            part_files.push(ukj_part);
+        }
+
+        let mut tensors: HashMap<String, TensorInfo> = HashMap::new();
+        // Cortes de `continue parameter`: base lógica -> fragmentos
+        // (parte, offset, nbytes, nombre del fragmento).
+        let mut continued: HashMap<String, Vec<(usize, u64, u64, String)>> = HashMap::new();
+        for (pi, ukj_part) in part_files.iter().enumerate() {
+            for t in &ukj_part.header.tensors {
+                let cols = t.dims.first().copied().unwrap_or(0) as usize;
+                let rows = if t.dims.len() <= 1 {
+                    1
+                } else {
+                    t.dims[1..].iter().product::<u64>() as usize
+                };
+                let qt = QuantType::from_ggml(t.ggml_type)?;
+                if t.continued_from.is_none() {
+                    let expect = qt.row_bytes(cols)?.checked_mul(rows).ok_or_else(|| {
+                        Error::new(format!("tensor '{}': tamaño desbordado", t.name))
+                    })?;
+                    if expect != t.nbytes as usize {
+                        return Err(Error::new(format!(
+                            "tensor '{}': {} bytes no coinciden con {rows}x{cols} ({expect})",
+                            t.name, t.nbytes
+                        )));
+                    }
+                    if let Some(declared) = t.rows {
+                        if declared as usize != rows && t.dims.len() > 1 {
+                            return Err(Error::new(format!(
+                                "tensor '{}': rows={declared} no coincide con las dimensiones ({rows})",
+                                t.name
+                            )));
+                        }
+                    }
+                } else if let Some(declared) = t.rows {
+                    // Un fragmento declara sus propias filas; no se puede inferir
+                    // el tamaño del tensor original desde `dims`.
+                    let expect = qt
+                        .row_bytes(cols)?
+                        .checked_mul(declared as usize)
+                        .ok_or_else(|| {
+                            Error::new(format!("tensor '{}': tamaño desbordado", t.name))
+                        })?;
+                    if expect != t.nbytes as usize {
+                        return Err(Error::new(format!(
+                            "corte '{}': {} bytes no coinciden con {declared}x{cols} ({expect})",
+                            t.name, t.nbytes
+                        )));
+                    }
+                }
+                let subs: Vec<SubRange> = t
+                    .subs
+                    .iter()
+                    .map(|s| SubRange {
+                        index: s.index,
+                        row_start: s.row_start,
+                        row_count: s.row_count,
+                        byte_offset: s.byte_offset,
+                        nbytes: s.nbytes,
+                    })
+                    .collect();
+
+                if let Some(base) = &t.continued_from {
+                    continued.entry(base.clone()).or_default().push((
+                        pi,
+                        t.offset,
+                        t.nbytes,
+                        t.name.clone(),
+                    ));
+                }
+                if tensors.contains_key(&t.name) {
+                    return Err(Error::new(format!(
+                        "tensor '{}' duplicado entre partes",
+                        t.name
+                    )));
+                }
+                tensors.insert(
+                    t.name.clone(),
+                    TensorInfo {
+                        name: t.name.clone(),
+                        qt,
+                        rows,
+                        cols,
+                        offset: t.offset,
+                        nbytes: t.nbytes,
+                        route: t.route.clone(),
+                        density: t.density.clone(),
+                        subs,
+                        part: pi,
+                    },
+                );
+            }
         }
 
         // Reensambla el tensor lógico para que el motor siga llamándolo por su
         // nombre original aunque el contenedor lo haya partido (definición 46).
+        // Los fragmentos deben ser contiguos y vivir en la misma parte.
         let mut logical = HashMap::new();
-        for (base, mut parts) in continued {
-            if tensors.contains_key(&base) || parts.is_empty() {
+        for (base, mut frags) in continued {
+            if tensors.contains_key(&base) || frags.is_empty() {
                 continue;
             }
-            parts.sort_by_key(|p| p.0);
-            let first = &tensors[&parts[0].2];
+            frags.sort_by_key(|f| (f.0, f.1));
+            let part_idx = frags[0].0;
+            if frags.iter().any(|f| f.0 != part_idx) {
+                return Err(Error::new(format!(
+                    "grupo continued '{}' repartido entre partes: los fragmentos deben vivir en la misma parte",
+                    base
+                )));
+            }
+            let first = &tensors[&frags[0].3];
             let mut expected = first.offset;
             let mut total = 0u64;
-            for (offset, nbytes, _name) in &parts {
+            for (_, offset, nbytes, _) in &frags {
                 if *offset != expected {
                     break;
                 }
@@ -355,21 +449,58 @@ impl OlmoeModel {
                     route: None,
                     density: None,
                     subs: Vec::new(),
+                    part: part_idx,
                 },
             );
         }
 
+        // Agrega rutas de todas las partes: fuente de verdad global.
+        let mut routes: Vec<crate::format::Route> = Vec::new();
+        let mut route_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for pf in &part_files {
+            for r in &pf.header.routes {
+                if let Some(&idx) = route_index.get(&r.id) {
+                    let existing = &mut routes[idx];
+                    for t in &r.tensors {
+                        if !existing.tensors.iter().any(|x| x == t) {
+                            existing.tensors.push(t.clone());
+                        }
+                    }
+                } else {
+                    route_index.insert(r.id.clone(), routes.len());
+                    routes.push(r.clone());
+                }
+            }
+        }
+
+        let cfg = OlmoeConfig::from_header(&primary.header)?;
+        let tokenizer = Tokenizer::from_header(&primary.header)?;
+
+        let mut parts = Vec::with_capacity(part_paths.len());
+        for (i, pp) in part_paths.iter().enumerate() {
+            let file = File::open(pp)
+                .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", pp.display())))?;
+            let mmap = unsafe { MmapOptions::new().map(&file)? };
+            parts.push(PartData {
+                mmap,
+                payload_offset: part_files[i].container.payload_offset as usize,
+                payload_len: part_files[i].container.payload_len,
+            });
+        }
+
         Ok(Self {
-            ukj,
-            mmap,
-            payload_offset,
+            ukj: primary,
+            parts,
             cfg,
             tensors,
+            routes,
             logical,
             tokenizer,
             expert_mask: None,
             renormalize_moe: false,
-            usage: std::cell::RefCell::new(None),
+            usage: RefCell::new(None),
+            expert_temp: 1.0,
             tics: RefCell::new(None),
             operator_log: RefCell::new(None),
             tics_actions: Cell::new(0),
@@ -381,8 +512,16 @@ impl OlmoeModel {
         &self.cfg
     }
 
+    pub fn parts(&self) -> &[PartData] {
+        &self.parts
+    }
+
     pub fn tensor_infos(&self) -> &HashMap<String, TensorInfo> {
         &self.tensors
+    }
+
+    pub fn routes(&self) -> &[crate::format::Route] {
+        &self.routes
     }
 
     pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo> {
@@ -393,16 +532,16 @@ impl OlmoeModel {
     }
 
     pub fn payload_offset(&self) -> usize {
-        self.payload_offset
+        self.parts.first().map(|p| p.payload_offset).unwrap_or(0)
     }
 
-    /// Vista del archivo mapeado completo (cabecera incluida).
+    /// Vista del archivo mapeado completo (cabecera incluida) de la parte 0.
     pub fn mmap(&self) -> &Mmap {
-        &self.mmap
+        &self.parts[0].mmap
     }
 
     pub fn payload_len(&self) -> u64 {
-        self.ukj.container.payload_len
+        self.parts.iter().map(|p| p.payload_len).sum()
     }
 
     pub fn density(&self) -> &str {
@@ -443,19 +582,21 @@ impl OlmoeModel {
 
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let t = self.tensor_info(name)?;
-        let start = self.payload_offset + t.offset as usize;
+        let part = &self.parts[t.part];
+        let start = part.payload_offset + t.offset as usize;
         let end = start + t.nbytes as usize;
-        if end > self.mmap.len() {
+        if end > part.mmap.len() {
             return Err(Error::new(format!(
                 "tensor '{}' excede el archivo mapeado",
                 name
             )));
         }
-        Ok(&self.mmap[start..end])
+        Ok(&part.mmap[start..end])
     }
 
     pub fn tensor_row_bytes(&self, name: &str, start: usize, count: usize) -> Result<&[u8]> {
         let t = self.tensor_info(name)?;
+        let part = &self.parts[t.part];
         let rb = t.row_bytes()?;
         if start + count > t.rows {
             return Err(Error::new(format!(
@@ -465,9 +606,9 @@ impl OlmoeModel {
                 t.rows
             )));
         }
-        let off = self.payload_offset + t.offset as usize + start * rb;
+        let off = part.payload_offset + t.offset as usize + start * rb;
         let len = count * rb;
-        Ok(&self.mmap[off..off + len])
+        Ok(&part.mmap[off..off + len])
     }
 
     /// Restringe el MoE a un subconjunto de expertos (uno por bit). `None`
@@ -532,8 +673,8 @@ impl OlmoeModel {
             .map(|l| l.path().to_path_buf())
     }
 
-    /// Rangos (inicio, longitud) de los tensores de expertos de una capa.
-    fn expert_ranges(&self, layer: usize) -> Vec<(usize, usize)> {
+    /// Rangos (parte, offset, longitud) de los tensores de expertos de una capa.
+    fn expert_ranges(&self, layer: usize) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::with_capacity(3);
         for suffix in [
             "ffn_gate_exps.weight",
@@ -541,7 +682,7 @@ impl OlmoeModel {
             "ffn_down_exps.weight",
         ] {
             if let Ok(t) = self.tensor_info(&format!("blk.{layer}.{suffix}")) {
-                out.push((self.payload_offset + t.offset as usize, t.nbytes as usize));
+                out.push((t.part, t.offset as usize, t.nbytes as usize));
             }
         }
         out
@@ -552,13 +693,15 @@ impl OlmoeModel {
     fn madvise_layer_experts(&self, layer: usize, advice: i32) -> u64 {
         let page = PAGE_SIZE as usize;
         let mut touched = 0u64;
-        for (start, len) in self.expert_ranges(layer) {
+        for (part_idx, offset, len) in self.expert_ranges(layer) {
+            let part = &self.parts[part_idx];
+            let start = part.payload_offset + offset;
             let aligned = start & !(page - 1);
             let end = (start + len + page - 1) & !(page - 1);
             if end <= aligned {
                 continue;
             }
-            let ptr = unsafe { self.mmap.as_ptr().add(aligned) as *mut std::ffi::c_void };
+            let ptr = unsafe { part.mmap.as_ptr().add(aligned) as *mut std::ffi::c_void };
             let rc = unsafe { madvise_range(ptr, end - aligned, advice) };
             if rc == 0 {
                 touched += (end - aligned) as u64;
@@ -719,9 +862,10 @@ impl OlmoeModel {
             )));
         }
         let rb = t.row_bytes()?;
-        let off = self.payload_offset + t.offset as usize + token as usize * rb;
+        let part = &self.parts[t.part];
+        let off = part.payload_offset + t.offset as usize + token as usize * rb;
         let mut out = vec![0.0f32; t.cols];
-        dequant_row(t.qt, &self.mmap[off..off + rb], t.cols, &mut out)?;
+        dequant_row(t.qt, &part.mmap[off..off + rb], t.cols, &mut out)?;
         Ok(out)
     }
 

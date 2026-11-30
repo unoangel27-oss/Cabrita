@@ -26,6 +26,37 @@ fn copy_fixture(dir: &Path) -> PathBuf {
     target
 }
 
+/// Copia un fixture cambiando `model.id` en la cabecera y recalculando su
+/// SHA-256. El payload no cambia, así que sirve para probar varios modelos
+/// con el mismo motor sin añadir otro binario al repositorio.
+fn copy_fixture_with_model_id(dir: &Path, name: &str, new_id: &str) -> PathBuf {
+    let target = dir.join(name);
+    let mut bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let header_start = 88;
+    let header =
+        String::from_utf8(bytes[header_start..header_start + header_len].to_vec()).unwrap();
+    let old_id = serde_json::from_str::<serde_json::Value>(&header).unwrap()["model"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        old_id.len(),
+        new_id.len(),
+        "el id debe conservar la longitud"
+    );
+    let patched = header.replace(
+        &format!("\"id\":\"{old_id}\""),
+        &format!("\"id\":\"{new_id}\""),
+    );
+    assert_ne!(patched, header, "no se encontró model.id en la cabecera");
+    bytes[header_start..header_start + header_len].copy_from_slice(patched.as_bytes());
+    let digest = Sha256::digest(patched.as_bytes());
+    bytes[16..48].copy_from_slice(&digest);
+    fs::write(&target, &bytes).unwrap();
+    target
+}
+
 fn flip(path: &Path, offset: u64) {
     let mut f = fs::OpenOptions::new()
         .read(true)
@@ -239,6 +270,7 @@ fn cli_chat_routes_without_world_flag() {
             "1",
             "--no-stream",
             "--json",
+            "--no-memory",
         ])
         .output()
         .unwrap();
@@ -273,6 +305,7 @@ fn cli_chat_unknown_text_uses_incomplete_mode() {
             "1",
             "--no-stream",
             "--json",
+            "--no-memory",
         ])
         .output()
         .unwrap();
@@ -452,6 +485,7 @@ fn cli_serve_openai_and_gui() {
             "--worlds",
             fixture("tiny-worlds.json").to_str().unwrap(),
             "--no-verify-payload",
+            "--no-memory",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -469,10 +503,11 @@ fn cli_serve_openai_and_gui() {
     assert!(page.contains("Cabrita"));
     assert!(page.contains("Deploy weights"));
 
-    let body = "{\"model\":\"cabrita\",\"messages\":[{\"role\":\"user\",\"content\":\"hola\"}],\"max_tokens\":1}";
+    let body = "{\"model\":\"tiny-olmoe-p8_p\",\"messages\":[{\"role\":\"user\",\"content\":\"hola\"}],\"max_tokens\":1}";
     let response = http(&addr, "POST", "/v1/chat/completions", Some(body));
     let value: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(value["object"], "chat.completion");
+    assert_eq!(value["model"], "tiny-olmoe-p8_p");
     assert_eq!(value["choices"][0]["message"]["role"], "assistant");
 
     let deployed = http(
@@ -484,6 +519,80 @@ fn cli_serve_openai_and_gui() {
     let value: serde_json::Value = serde_json::from_str(&deployed).unwrap();
     assert_eq!(value["ok"], true);
     assert_eq!(value["worlds"][0], "codigo");
+}
+
+#[test]
+fn cli_serve_multiple_models_and_unknown_model_404() {
+    let dir = tempdir().unwrap();
+    let alt = copy_fixture_with_model_id(dir.path(), "alt.ukj", "tiny-olmoe-p8_q");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "serve",
+            fixture("tiny-olmoe-continue.ukj").to_str().unwrap(),
+            alt.to_str().unwrap(),
+            "--addr",
+            &addr,
+            "--ctx",
+            "64",
+            "--no-verify-payload",
+            "--no-memory",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = ServerGuard(child);
+
+    wait_for_server(&addr);
+
+    let status = http(&addr, "GET", "/api/status", None);
+    let value: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(value["default_model"], "tiny-olmoe-p8_p");
+    let models = value["models"].as_array().unwrap();
+    assert!(models.iter().any(|m| m == "tiny-olmoe-p8_p"), "{status}");
+    assert!(models.iter().any(|m| m == "tiny-olmoe-p8_q"), "{status}");
+
+    let list = http(&addr, "GET", "/v1/models", None);
+    assert!(
+        list.contains("tiny-olmoe-p8_p") && list.contains("tiny-olmoe-p8_q"),
+        "{list}"
+    );
+
+    let body = "{\"model\":\"tiny-olmoe-p8_q\",\"messages\":[{\"role\":\"user\",\"content\":\"hola\"}],\"max_tokens\":1}";
+    let response = http(&addr, "POST", "/v1/chat/completions", Some(body));
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["object"], "chat.completion");
+    assert_eq!(value["model"], "tiny-olmoe-p8_q");
+
+    let unknown = http(
+        &addr,
+        "POST",
+        "/v1/chat/completions",
+        Some("{\"model\":\"no-existe\",\"messages\":[{\"role\":\"user\",\"content\":\"hola\"}]}"),
+    );
+    assert!(unknown.contains("no cargado"), "{unknown}");
+
+    // Dos modelos atienden peticiones simultáneas sin bloquearse entre sí.
+    let mut handles = Vec::new();
+    for model in ["tiny-olmoe-p8_p", "tiny-olmoe-p8_q"] {
+        let addr = addr.clone();
+        let model = model.to_string();
+        handles.push(thread::spawn(move || {
+            let body = format!(
+                "{{\"model\":\"{model}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hola\"}}],\"max_tokens\":1}}"
+            );
+            let response = http(&addr, "POST", "/v1/chat/completions", Some(&body));
+            let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(value["object"], "chat.completion", "{response}");
+            assert_eq!(value["model"], model, "{response}");
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(http(&addr, "GET", "/health", None).contains("\"ok\":true"));
 }
 
 #[test]
@@ -831,4 +940,246 @@ fn cli_subs_repair_leaves_a_checkpoint() {
         backups >= 1,
         "no se creó ningún checkpoint en {checkpoints:?}"
     );
+}
+
+fn write_ukj_file(path: &Path, mut header: serde_json::Value, payload: &[u8]) {
+    use sha2::{Digest, Sha256};
+
+    let obj = header
+        .as_object_mut()
+        .expect("header synthetic UKJ debe ser un objeto JSON");
+    let payload_sha = format!("{:x}", Sha256::digest(payload));
+    let payload_obj = obj
+        .entry("payload")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .expect("payload debe ser objeto");
+    payload_obj.insert(
+        "length".to_string(),
+        serde_json::json!(payload.len() as u64),
+    );
+    payload_obj
+        .entry("alignment".to_string())
+        .or_insert(serde_json::json!(8u64));
+    payload_obj.insert("sha256".to_string(), serde_json::json!(payload_sha));
+
+    let header_bytes = serde_json::to_vec(&header).expect("header JSON serializable");
+    let header_sha: [u8; 32] = Sha256::digest(&header_bytes).into();
+    let payload_sha: [u8; 32] = Sha256::digest(payload).into();
+
+    let mut preamble = [0u8; 88];
+    preamble[0..4].copy_from_slice(b"UKJ1");
+    preamble[4..8].copy_from_slice(&1u32.to_le_bytes());
+    preamble[8..16].copy_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    preamble[16..48].copy_from_slice(&header_sha);
+    preamble[48..56].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    preamble[56..88].copy_from_slice(&payload_sha);
+
+    let mut file_hasher = Sha256::new();
+    let mut f = fs::File::create(path).expect("crear UKJ synthetic");
+    for chunk in [&preamble[..], &header_bytes, payload] {
+        f.write_all(chunk).expect("escribir UKJ synthetic");
+        file_hasher.update(chunk);
+    }
+    let trailer: [u8; 32] = file_hasher.finalize().into();
+    f.write_all(&trailer)
+        .expect("escribir trailer UKJ synthetic");
+}
+
+#[test]
+fn split_model_loads_like_the_single_file() {
+    let inspect = |file: PathBuf| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+            .args(["inspect", file.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let whole = inspect(fixture("tiny-olmoe-continue.ukj"));
+    let part = inspect(fixture("tiny-olmoe-continue.part1of2.ukj"));
+    assert_eq!(part["model_id"], whole["model_id"]);
+    assert_eq!(part["partes"], 2);
+    assert_eq!(part["tensors_count"], whole["tensors_count"]);
+    assert_eq!(part["routes_count"], whole["routes_count"]);
+    assert_eq!(part["densities_count"], whole["densities_count"]);
+
+    let chat = |file: PathBuf| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+            .args([
+                "chat",
+                file.to_str().unwrap(),
+                "--prompt",
+                "hola",
+                "--worlds",
+                fixture("tiny-worlds.json").to_str().unwrap(),
+                "--max-tokens",
+                "1",
+                "--no-stream",
+                "--json",
+                "--no-memory",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let whole = chat(fixture("tiny-olmoe-continue.ukj"));
+    let part = chat(fixture("tiny-olmoe-continue.part1of2.ukj"));
+    assert_eq!(part["response"], whole["response"]);
+    assert_eq!(
+        part["metrics"]["prompt_tokens"],
+        whole["metrics"]["prompt_tokens"]
+    );
+    assert_eq!(
+        part["metrics"]["generated_tokens"],
+        whole["metrics"]["generated_tokens"]
+    );
+    assert_eq!(part["metrics"]["density"], whole["metrics"]["density"]);
+    assert_eq!(part["router"]["worlds"], whole["router"]["worlds"]);
+}
+
+#[test]
+fn duplicate_tensor_name_across_parts_errors() {
+    use cabrita::model::OlmoeModel;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cabrita-dup-tensor-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let payload = vec![0u8; 64];
+    let tensor = serde_json::json!({
+        "name": "dup.weight",
+        "dtype": "F32",
+        "dims": [4, 2],
+        "nbytes": 32,
+        "subs": [{"index": 0, "byte_offset": 0, "nbytes": 32}],
+        "offset": 0,
+        "alignment": 64,
+        "density": "p1_p",
+    });
+    let base_header = |parte: u32| {
+        serde_json::json!({
+            "format": "UKJ", "version": 1, "partes": 2, "parte": parte,
+            "model": { "id": "dup-test", "name": "dup", "family": "test", "source": "t", "vocab": 4 },
+            "tokenizer": { "type": "test", "vocab": 4 },
+            "arch": { "type": "test", "layers": 1, "d_model": 4, "n_heads": 1, "n_kv_heads": 1, "d_head": 4, "d_ff": 8, "vocab": 4, "norm_eps": 1e-5 },
+            "quant": { "default": "p1_p" },
+            "densities": { "default": "p1_p", "available": ["p1_p"] },
+            "tensors": [tensor.clone()],
+            "routes": [{"id": "base", "label": "base", "kind": "test", "auto": false, "density": "p1_p", "tensors": ["dup.weight"]}],
+            "operators": [{"name": "test-op"}],
+            "payload": { "length": payload.len(), "alignment": 64, "sha256": "0".repeat(64) }
+        })
+    };
+
+    let p1 = dir.join("model.part1of2.ukj");
+    let p2 = dir.join("model.part2of2.ukj");
+    write_ukj_file(&p1, base_header(1), &payload);
+    write_ukj_file(&p2, base_header(2), &payload);
+
+    let err = match OlmoeModel::open(&p1) {
+        Ok(_) => panic!("debería fallar por tensor duplicado entre partes"),
+        Err(e) => format!("{e}"),
+    };
+    assert!(
+        err.contains("duplicado entre partes"),
+        "error inesperado: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continued_group_split_across_parts_errors() {
+    use cabrita::model::OlmoeModel;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cabrita-cont-split-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let payload = vec![0u8; 32];
+    let tensor1 = serde_json::json!({
+        "name": "w__part1of2",
+        "dtype": "F32",
+        "dims": [4, 2],
+        "nbytes": 32,
+        "subs": [{"index": 0, "byte_offset": 0, "nbytes": 32}],
+        "offset": 0,
+        "alignment": 64,
+        "density": "p1_p",
+        "continued_from": "w"
+    });
+    let tensor2 = serde_json::json!({
+        "name": "w__part2of2",
+        "dtype": "F32",
+        "dims": [4, 2],
+        "nbytes": 32,
+        "subs": [{"index": 0, "byte_offset": 0, "nbytes": 32}],
+        "offset": 0,
+        "alignment": 64,
+        "density": "p1_p",
+        "continued_from": "w"
+    });
+
+    let header1 = serde_json::json!({
+        "format": "UKJ", "version": 1, "partes": 2, "parte": 1,
+        "model": { "id": "cont-test", "name": "cont", "family": "test", "source": "t", "vocab": 4 },
+        "tokenizer": { "type": "test", "vocab": 4 },
+        "arch": { "type": "test", "layers": 1, "d_model": 4, "n_heads": 1, "n_kv_heads": 1, "d_head": 4, "d_ff": 8, "vocab": 4, "norm_eps": 1e-5 },
+        "quant": { "default": "p1_p" },
+        "densities": { "default": "p1_p", "available": ["p1_p"] },
+        "tensors": [tensor1],
+        "routes": [{"id": "base", "label": "base", "kind": "test", "auto": false, "density": "p1_p", "tensors": ["w__part1of2"]}],
+        "operators": [{"name": "test-op"}],
+        "payload": { "length": payload.len(), "alignment": 64, "sha256": "0".repeat(64) }
+    });
+    let header2 = serde_json::json!({
+        "format": "UKJ", "version": 1, "partes": 2, "parte": 2,
+        "model": { "id": "cont-test", "name": "cont", "family": "test", "source": "t", "vocab": 4 },
+        "tokenizer": { "type": "test", "vocab": 4 },
+        "arch": { "type": "test", "layers": 1, "d_model": 4, "n_heads": 1, "n_kv_heads": 1, "d_head": 4, "d_ff": 8, "vocab": 4, "norm_eps": 1e-5 },
+        "quant": { "default": "p1_p" },
+        "densities": { "default": "p1_p", "available": ["p1_p"] },
+        "tensors": [tensor2],
+        "routes": [{"id": "base", "label": "base", "kind": "test", "auto": false, "density": "p1_p", "tensors": ["w__part2of2"]}],
+        "operators": [{"name": "test-op"}],
+        "payload": { "length": payload.len(), "alignment": 64, "sha256": "0".repeat(64) }
+    });
+
+    let p1 = dir.join("model.part1of2.ukj");
+    let p2 = dir.join("model.part2of2.ukj");
+    write_ukj_file(&p1, header1, &payload);
+    write_ukj_file(&p2, header2, &payload);
+
+    let err = match OlmoeModel::open(&p1) {
+        Ok(_) => panic!("debería fallar por grupo continued repartido entre partes"),
+        Err(e) => format!("{e}"),
+    };
+    assert!(
+        err.contains("repartido entre partes"),
+        "error inesperado: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

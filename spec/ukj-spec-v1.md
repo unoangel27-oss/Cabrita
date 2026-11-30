@@ -13,7 +13,8 @@
 
 ## 1. Files
 
-- **`.ukj`** — the single distributable file: **one file = one model**. Container (zip-like, custom extension) with: weights, parameters, **subparameters (dormant)**, routes/worlds, operators, density declarations and metadata.
+- **`.ukj`** — the single distributable file: **one file = one model** (or one part of a sharded model, see below). Container (zip-like, custom extension) with: weights, parameters, **subparameters (dormant)**, routes/worlds, operators, density declarations and metadata.
+- **Sharding v2:** a model may be split into N valid `.ukj` parts named `{stem}.part{k}of{n}.ukj`. Each part declares `partes` (total, integer ≥ 1) and `parte` (1-based index, required when `partes > 1`); an absent `partes` or `partes: 1` means a single file, and `parte` without `partes` is invalid. Every part has its own header and payload with only its tensors (offsets local to that part); opening part 1 discovers its siblings and exposes the same tensors as the non-split model.
 - **`.subs`** — working copy of the subparameters, **one per model**, in Cabrita's system folder (e.g. `~/.cabrita/`). Materialized on install/convert of the `.ukj`. If missing or out of sync: **Cabrita repairs** it by regenerating it from the `.ukj`.
 
 - **Incomplete mode:** a `.ukj` without a materialized `.subs` runs with parameters alone: possible, but incomplete (empty of route knowledge). Cabrita warns. It is the fallback of "world not found" (degraded option, not default).
@@ -70,7 +71,7 @@ The two operators are **independent** (they do not form a pair; the reversibilit
 ## 5. Cabrita Runtime — phase 1
 
 - **Context:** traditional context window. `toji` + `.mem` = phase 2.
-- **Inference:** prefill + decode + streaming. Backends: **CPU and Vulkan**. Platforms: Windows (`.exe`) and Linux (AppImage); macOS later.
+- **Inference:** prefill + decode + streaming. Backends: **CPU and Vulkan**. Platforms: Windows (`.exe`), Linux (AppImage) and macOS (CI `macos-latest` and `scripts/package_macos.sh`; no cross-compile from Linux).
 - **Loading:** streaming without loading all into RAM, per route; `.subs` dormant until activation. A 200 GB model does not consume 200 GB: only the activated piece.
 - **Metrics:** tokens/s, RAM, latency; public benchmark in F1.2.
 

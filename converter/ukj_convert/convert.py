@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import struct
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .container import open_ukj
 from .format import (
     ALIGN,
     MAGIC,
     PREAMBLE,
+    PREAMBLE_LEN,
     VERSION,
     UkjError,
     align_up,
@@ -24,8 +28,10 @@ from .format import (
     json_safe,
     parse_density,
     plan_subs,
+    read_exact,
     slugify,
     utc_now,
+    validate_header,
 )
 from .gguf import GGUFReader
 
@@ -218,6 +224,8 @@ def build_header(
     model_id: str,
     source_path: str,
     continue_irregular: bool = False,
+    partes: int | None = None,
+    parte: int | None = None,
 ) -> Dict[str, Any]:
     p = parse_density(density)
     density = density_code(p)
@@ -319,6 +327,10 @@ def build_header(
         "densities": density_table(density),
         "tensors": tensors,
     }
+    if partes is not None:
+        header["partes"] = int(partes)
+        header["parte"] = int(parte) if parte is not None else 1
+    return header
 
 
 def convert_gguf(
@@ -431,3 +443,177 @@ def convert_gguf(
         subs_path = extract_subs(output, subs_dir=subs_dir, force=True, log=log)
         result["subs"] = subs_path
     return result
+
+
+def split_ukj(
+    source: str,
+    partes: int,
+    output_dir: str | None = None,
+    log=None,
+) -> list[str]:
+    """Divide un .ukj en N partes válidas.
+
+    Cada parte contiene un subconjunto de tensores con su propio payload
+    y cabecera (partes/parte). Las partes pueden abrirse juntas con
+    OlmoeModel::open sobre la parte 1.
+    """
+    if partes < 1:
+        raise ValueError("partes debe ser >= 1")
+    src = os.path.abspath(source)
+    out_dir = os.path.abspath(output_dir or os.path.dirname(src) or ".")
+    os.makedirs(out_dir, exist_ok=True)
+    ukj = open_ukj(src, verify_payload=True, verify_trailer=True)
+    header = ukj.header
+    payload_len = ukj.payload_len
+    validate_header(header, payload_len)
+    if int(header.get("partes", 1)) > 1:
+        raise ValueError("no se puede dividir un archivo que ya es una parte")
+    with open(src, "rb") as f:
+        f.seek(ukj.payload_offset)
+        payload = f.read(payload_len)
+    if len(payload) != payload_len:
+        raise UkjError("payload UKJ truncado")
+
+    tensors = header.get("tensors", [])
+    # Agrupa los cortes de `continue parameter`: el runtime solo reensambla el
+    # tensor lógico si sus fragmentos son contiguos y viven en la misma parte.
+    units: List[List[Dict[str, Any]]] = []
+    unit_of: Dict[str, int] = {}
+    for t in tensors:
+        base = t.get("continued_from")
+        if base:
+            idx = unit_of.get(base)
+            if idx is None:
+                unit_of[base] = len(units)
+                units.append([t])
+            else:
+                units[idx].append(t)
+        else:
+            units.append([t])
+    if partes > len(units):
+        raise ValueError(
+            f"partes ({partes}) supera el número de grupos de tensores ({len(units)}); cada parte debe tener al menos un grupo"
+        )
+    # Reparte por bytes conservando el orden de los grupos y garantizando
+    # exactamente `partes` bloques no vacíos.
+    total_bytes = sum(int(t.get("nbytes", 0)) for t in tensors)
+    cumulative = [0]
+    for unit in units:
+        cumulative.append(
+            cumulative[-1] + sum(int(t.get("nbytes", 0)) for t in unit)
+        )
+    cuts = [0]
+    for k in range(1, partes):
+        ideal = total_bytes * k / partes
+        lo = cuts[-1] + 1
+        hi = len(units) - (partes - k)
+        cut = min(range(lo, hi + 1), key=lambda j: abs(cumulative[j] - ideal))
+        cuts.append(cut)
+    cuts.append(len(units))
+    chunks: List[List[Dict[str, Any]]] = []
+    for i in range(partes):
+        chunk: List[Dict[str, Any]] = []
+        for unit in units[cuts[i]:cuts[i + 1]]:
+            chunk.extend(unit)
+        chunks.append(chunk)
+    for k, chunk in enumerate(chunks, start=1):
+        if not chunk:
+            raise ValueError(
+                f"split inválido: la parte {k}/{partes} quedaría vacía"
+            )
+
+    stem = os.path.splitext(os.path.basename(src))[0]
+    # si el stem ya es .partXofY, quitar ese sufijo
+    m = re.match(r"^(.*)\.part\d+of\d+$", stem)
+    if m:
+        stem = m.group(1)
+
+    out_paths = []
+    for k, part_tensors in enumerate(chunks, start=1):
+        local_payload = bytearray()
+        local_tensors = []
+        for i, t in enumerate(part_tensors):
+            src_off = int(t.get("offset", 0))
+            nbytes = int(t.get("nbytes", 0))
+            tensor_bytes = payload[src_off:src_off + nbytes]
+            local_off = len(local_payload)
+            local_payload.extend(tensor_bytes)
+            # No alinear entre fragmentos del mismo tensor lógico: el runtime
+            # exige offsets contiguos para reensamblarlo.
+            base = t.get("continued_from")
+            next_same = (
+                i + 1 < len(part_tensors)
+                and base is not None
+                and part_tensors[i + 1].get("continued_from") == base
+            )
+            if not next_same:
+                pad = (-len(local_payload)) % ALIGN
+                if pad:
+                    local_payload.extend(b"\x00" * pad)
+            lt = dict(t)
+            lt["offset"] = local_off
+            lt["nbytes"] = nbytes
+            local_tensors.append(lt)
+
+        part_header = dict(header)
+        part_header["format"] = "UKJ"
+        part_header["version"] = VERSION
+        part_header["partes"] = partes
+        part_header["parte"] = k
+        part_header["tensors"] = local_tensors
+        local_names = {t["name"] for t in local_tensors}
+        local_routes = []
+        for route in header.get("routes", []):
+            kept = [n for n in route.get("tensors", []) if n in local_names]
+            if kept:
+                r = dict(route)
+                r["tensors"] = kept
+                local_routes.append(r)
+        part_header["routes"] = local_routes
+        model = dict(part_header.get("model", {}))
+        model["tensor_count"] = len(local_tensors)
+        part_header["model"] = model
+        part_header["payload"] = dict(header.get("payload", {}))
+        part_header["payload"]["length"] = len(local_payload)
+        part_header["payload"]["alignment"] = ALIGN
+        part_header["payload"].pop("sha256", None)
+
+        out_path = os.path.join(out_dir, f"{stem}.part{k}of{partes}.ukj")
+        _write_ukj_from_parts(out_path, part_header, bytes(local_payload))
+        out_paths.append(out_path)
+        if log:
+            log(f"  parte {k}/{partes}: {len(local_tensors)} tensores, {len(local_payload)/1e6:.1f} MB -> {out_path}")
+
+    return out_paths
+
+
+def _write_ukj_from_parts(path: str, header: dict, payload: bytes) -> None:
+    """Escribe un .ukj con cabecera/payload ya preparados (sin padding header-payload)."""
+    header = dict(header)
+    header.setdefault("format", "UKJ")
+    header.setdefault("version", VERSION)
+    header["payload"] = dict(header.get("payload", {}))
+    header["payload"]["length"] = len(payload)
+    header["payload"]["alignment"] = ALIGN
+    header["payload"]["sha256"] = hashlib.sha256(payload).hexdigest()
+
+    header_bytes = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    header_sha = hashlib.sha256(header_bytes).digest()
+    payload_sha = hashlib.sha256(payload).digest()
+
+    pre = bytearray(PREAMBLE_LEN)
+    pre[0:4] = MAGIC
+    struct.pack_into("<I", pre, 4, VERSION)
+    struct.pack_into("<Q", pre, 8, len(header_bytes))
+    pre[16:48] = header_sha
+    struct.pack_into("<Q", pre, 48, len(payload))
+    pre[56:88] = payload_sha
+
+    tmp = path + ".tmp"
+    file_hasher = hashlib.sha256()
+    with open(tmp, "wb") as out:
+        for chunk in (bytes(pre), header_bytes, payload):
+            out.write(chunk)
+            file_hasher.update(chunk)
+        out.write(file_hasher.digest())
+    os.replace(tmp, path)

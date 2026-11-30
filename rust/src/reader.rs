@@ -138,6 +138,62 @@ impl SubsFile {
     }
 }
 
+/// Nombre de fichero para una parte de un modelo repartido.
+pub fn part_file_name(base_stem: &str, parte: u32, partes: u32) -> String {
+    format!("{base_stem}.part{parte}of{partes}.ukj")
+}
+
+/// Dado la ruta de una parte (o del fichero base), devuelve el stem base y los índices.
+/// Retorna (base_stem, parte, partes).
+pub fn parse_part_file_name(name: &str) -> Option<(String, u32, u32)> {
+    let without_ext = name
+        .strip_suffix(".ukj")
+        .or_else(|| name.strip_suffix(".UKJ"))?;
+    let idx = without_ext.rfind(".part")?;
+    let suffix = &without_ext[idx + 5..]; // "KofN"
+    let (k_str, n_str) = suffix.split_once("of")?;
+    let k: u32 = k_str.parse().ok()?;
+    let n: u32 = n_str.parse().ok()?;
+    Some((without_ext[..idx].to_string(), k, n))
+}
+
+/// Dado la ruta de una parte, devuelve el stem base sin `.partKofN.ukj`.
+pub fn part_base_name(name: &str) -> Option<String> {
+    parse_part_file_name(name).map(|(base, _, _)| base)
+}
+
+/// Descubre todas las rutas de partes para un modelo shardeado.
+pub fn discover_part_paths(path: &Path, partes: u32) -> Result<Vec<PathBuf>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::new(format!("ruta inválida: {}", path.display())))?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_stem = if let Some((base, _, _)) = parse_part_file_name(name) {
+        base
+    } else {
+        name.strip_suffix(".ukj")
+            .or_else(|| name.strip_suffix(".UKJ"))
+            .unwrap_or(name)
+            .to_string()
+    };
+    let mut paths = Vec::with_capacity(partes as usize);
+    for k in 1..=partes {
+        let p = dir.join(part_file_name(&base_stem, k, partes));
+        if !p.exists() {
+            return Err(Error::new(format!(
+                "falta la parte {k}/{partes}: {}",
+                p.display()
+            )));
+        }
+        paths.push(p);
+    }
+    Ok(paths)
+}
+
 pub fn default_subs_root() -> PathBuf {
     if let Some(root) = std::env::var_os("CABRITA_HOME") {
         return PathBuf::from(root).join("models");

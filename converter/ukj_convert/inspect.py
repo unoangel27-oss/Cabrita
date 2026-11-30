@@ -37,6 +37,8 @@ def inspect_ukj(
         "path": ukj.path,
         "format": header.get("format"),
         "version": header.get("version"),
+        "partes": header.get("partes"),
+        "parte": header.get("parte"),
         "model_id": model.get("id"),
         "model_name": model.get("name"),
         "architecture": model.get("architecture"),
@@ -115,6 +117,9 @@ def format_summary(info: Dict[str, Any], show_tensors: bool = False) -> str:
         f"payload {_fmt_bytes(info['payload_bytes'])} · "
         f"sha256 {info['payload_sha256']}"
     )
+    partes = info.get("partes")
+    if partes and partes > 1:
+        lines.append(f"parte {info.get('parte')}/{partes} (sharding v2)")
     lines.append(
         f"rutas: {info['route_count']} · operadores: "
         f"{', '.join(info['operators'])} · densidad: {info['default_density']} · "

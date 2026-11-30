@@ -53,7 +53,7 @@ impl QuantType {
 
     pub fn row_bytes(self, cols: usize) -> Result<usize> {
         let bs = self.block_size();
-        if cols == 0 || cols % bs != 0 {
+        if cols == 0 || !cols.is_multiple_of(bs) {
             return Err(Error::new(format!(
                 "dimensión {cols} incompatible con bloques de {bs} del tipo {:?}",
                 self
@@ -197,13 +197,13 @@ pub fn dequant_block(qt: QuantType, bytes: &[u8], out: &mut [f32]) -> Result<()>
 pub fn dequant_row(qt: QuantType, bytes: &[u8], cols: usize, out: &mut [f32]) -> Result<()> {
     match qt {
         QuantType::F32 => {
-            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+            for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
             Ok(())
         }
         QuantType::F16 => {
-            for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+            for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
                 out[i] = f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32();
             }
             Ok(())
@@ -327,8 +327,8 @@ pub fn matmul(
                     &mut row,
                 )
                 .expect("fila F32/F16 válida");
-                for t in 0..seq {
-                    dst[t] = dot(&row, &xs[t * cols..(t + 1) * cols]);
+                for (d, xrow) in dst.iter_mut().zip(xs.chunks_exact(cols)).take(seq) {
+                    *d = dot(&row, xrow);
                 }
             });
         }
@@ -338,14 +338,12 @@ pub fn matmul(
             out.par_chunks_mut(seq).enumerate().for_each(|(r, dst)| {
                 let row = &weights[r * row_bytes..(r + 1) * row_bytes];
                 let mut tmp = [0.0f32; QK_K];
-                for t in 0..seq {
-                    dst[t] = 0.0;
-                }
+                dst[..seq].fill(0.0);
                 for b in 0..blocks {
                     dequant_block(qt, &row[b * bb..b * bb + bb], &mut tmp)
                         .expect("bloque cuantizado válido");
-                    for t in 0..seq {
-                        dst[t] += dot(&tmp, &xs[t * cols + b * QK_K..t * cols + (b + 1) * QK_K]);
+                    for (d, xrow) in dst.iter_mut().zip(xs.chunks_exact(cols)).take(seq) {
+                        *d += dot(&tmp, &xrow[b * QK_K..(b + 1) * QK_K]);
                     }
                 }
             });

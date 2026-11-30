@@ -13,16 +13,18 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::format::Route;
-use crate::model::{
-    madvise_range, rss_bytes, OlmoeModel, TensorInfo, MADV_DONTNEED, MADV_WILLNEED, PAGE_SIZE,
-};
+use crate::model::{madvise_range, rss_bytes, OlmoeModel, TensorInfo, MADV_DONTNEED, PAGE_SIZE};
 use crate::router::{Activation, WorldTaxonomy};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ByteRange {
+    /// Offset relativo al inicio del payload de la parte.
     pub offset: u64,
     pub len: u64,
     pub label: String,
+    /// Índice de parte (0-based). 0 para modelos no shardeados.
+    #[serde(default)]
+    pub part: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,7 +68,7 @@ fn expert_row_counts(name: &str, info: &TensorInfo, n_experts: usize) -> Option<
     {
         return None;
     }
-    if n_experts == 0 || info.rows % n_experts != 0 {
+    if n_experts == 0 || !info.rows.is_multiple_of(n_experts) {
         return None;
     }
     Some((info.rows / n_experts, n_experts))
@@ -74,15 +76,21 @@ fn expert_row_counts(name: &str, info: &TensorInfo, n_experts: usize) -> Option<
 
 fn push_range(
     ranges: &mut Vec<ByteRange>,
-    seen: &mut HashSet<(u64, u64)>,
+    seen: &mut HashSet<(usize, u64, u64)>,
+    part: usize,
     offset: u64,
     len: u64,
     label: String,
 ) {
-    if len == 0 || !seen.insert((offset, len)) {
+    if len == 0 || !seen.insert((part, offset, len)) {
         return;
     }
-    ranges.push(ByteRange { offset, len, label });
+    ranges.push(ByteRange {
+        offset,
+        len,
+        label,
+        part,
+    });
 }
 
 /// Máscara de expertos por capa para uno o varios mundos. Cada bit `e`
@@ -130,8 +138,8 @@ pub fn expert_mask_for(
                     spec.id
                 )));
             }
-            for layer in 0..layers {
-                mask[layer] |= 1u64 << e;
+            for m in mask.iter_mut().take(layers) {
+                *m |= 1u64 << e;
             }
             any = true;
         }
@@ -178,6 +186,7 @@ pub fn build_plan(
                 push_range(
                     &mut ranges,
                     &mut seen,
+                    info.part,
                     info.offset,
                     info.nbytes,
                     name.clone(),
@@ -247,6 +256,7 @@ pub fn build_plan(
                         push_range(
                             &mut ranges,
                             &mut seen,
+                            info.part,
                             off,
                             len,
                             format!("{name}[experto {e}]"),
@@ -259,6 +269,7 @@ pub fn build_plan(
             push_range(
                 &mut ranges,
                 &mut seen,
+                info.part,
                 info.offset,
                 info.nbytes,
                 name.clone(),
@@ -313,6 +324,7 @@ pub fn build_plan(
             push_range(
                 &mut ranges,
                 &mut seen,
+                info.part,
                 info.offset,
                 info.nbytes,
                 name.clone(),
@@ -320,7 +332,7 @@ pub fn build_plan(
             tensors_used.insert(name.clone());
         }
     }
-    ranges.sort_by_key(|r| r.offset);
+    ranges.sort_by_key(|r| (r.part, r.offset));
     let loaded_bytes = ranges.iter().map(|r| r.len).sum();
     Ok(RoutePlan {
         worlds: activation.worlds.clone(),
@@ -341,18 +353,12 @@ impl OlmoeModel {
         let before = rss_bytes();
         let t0 = Instant::now();
         let mut pages = 0u64;
-        let base = self.mmap().as_ptr() as usize;
         for r in &plan.ranges {
-            let addr = base + self.payload_offset() + r.offset as usize;
+            let part = &self.parts()[r.part];
+            let base = part.mmap.as_ptr() as usize;
+            let addr = base + part.payload_offset + r.offset as usize;
             let end = addr + r.len as usize;
             let aligned = addr & !(PAGE_SIZE - 1);
-            unsafe {
-                madvise_range(
-                    aligned as *mut std::ffi::c_void,
-                    end - aligned,
-                    MADV_WILLNEED,
-                );
-            }
             let mut p = aligned;
             while p < end {
                 // Lectura volátil: impide que el compilador elimine el toque.
@@ -378,9 +384,10 @@ impl OlmoeModel {
     pub fn unload_plan(&self, plan: &RoutePlan) -> LoadStats {
         let before = rss_bytes();
         let t0 = Instant::now();
-        let base = self.mmap().as_ptr() as usize;
         for r in &plan.ranges {
-            let addr = base + self.payload_offset() + r.offset as usize;
+            let part = &self.parts()[r.part];
+            let base = part.mmap.as_ptr() as usize;
+            let addr = base + part.payload_offset + r.offset as usize;
             let end = addr + r.len as usize;
             let aligned = addr & !(PAGE_SIZE - 1);
             unsafe {
@@ -393,7 +400,7 @@ impl OlmoeModel {
         }
         let after = rss_bytes();
         LoadStats {
-            bytes: plan.loaded_bytes,
+            bytes: 0,
             pages: 0,
             rss_before: before,
             rss_after: after,
@@ -420,6 +427,7 @@ mod tests {
             route: None,
             density: None,
             subs: Vec::new(),
+            part: 0,
         }
     }
 

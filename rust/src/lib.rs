@@ -5,6 +5,7 @@ pub mod error;
 pub mod eval;
 pub mod format;
 pub mod inspect;
+pub mod memory;
 pub mod model;
 pub mod operators;
 pub mod quant;

@@ -220,6 +220,22 @@ impl ChatSession {
         self.tokens.clear();
     }
 
+    /// Restore session messages and system from a MemoryState (used after auto-read).
+    pub fn restore_memory(&mut self, msgs: Vec<ChatMessage>, system: Option<String>) {
+        self.messages = msgs;
+        self.system = system;
+        self.cache.reset();
+        self.tokens.clear();
+    }
+
+    pub fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    pub fn system(&self) -> Option<&str> {
+        self.system.as_deref()
+    }
+
     pub fn respond<F: FnMut(&str)>(
         &mut self,
         user: &str,
@@ -239,6 +255,11 @@ impl ChatSession {
     }
 
     /// Responde a una lista completa de mensajes (API compatible OpenAI).
+    ///
+    /// Si la sesión tiene memoria persistida restaurada y el request entrante
+    /// no trae historial previo (o solo el turno actual), se antepone el
+    /// contexto persistido para no perderlo. Si el request ya trae historial
+    /// propio, se usa tal cual para evitar duplicados.
     pub fn respond_chat<F: FnMut(&str)>(
         &mut self,
         messages: &[ChatMessage],
@@ -247,8 +268,32 @@ impl ChatSession {
     ) -> Result<(String, TurnMetrics)> {
         self.cache.reset();
         self.tokens.clear();
-        self.messages = messages.to_vec();
-        let prompt = self.model.tokenizer.build_prompt(None, messages, true);
+
+        let has_persisted = !self.messages.is_empty();
+        let incoming_has_history = messages.iter().any(|m| m.role == Role::Assistant);
+
+        if has_persisted && !incoming_has_history {
+            // Request stateless/turno actual: anteponer memoria persistida.
+            // Evitar duplicar si los mensajes entrantes ya coinciden con la cola.
+            let tail_len = messages.len();
+            let already_suffix = tail_len > 0
+                && self.messages.len() >= tail_len
+                && self.messages[self.messages.len() - tail_len..] == messages[..];
+            if !already_suffix {
+                let mut merged = self.messages.clone();
+                merged.extend_from_slice(messages);
+                self.messages = merged;
+            }
+            // Si ya es sufijo, conservar el historial persistido tal cual.
+        } else {
+            // Sin memoria persistida, o el cliente trae su propio historial.
+            self.messages = messages.to_vec();
+        }
+
+        let prompt = self
+            .model
+            .tokenizer
+            .build_prompt(None, &self.messages, true);
         self.generate(prompt, opts, on_token)
     }
 

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use fancy_regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
@@ -10,14 +11,15 @@ use crate::format::Header;
 
 const PRETOKEN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     System,
     User,
     Assistant,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
@@ -148,7 +150,7 @@ impl Tokenizer {
                     .ranks
                     .get(&(symbols[i].clone(), symbols[i + 1].clone()))
                 {
-                    if best.map_or(true, |(r, _)| rank < r) {
+                    if best.is_none_or(|(r, _)| rank < r) {
                         best = Some((rank, i));
                     }
                 }
@@ -345,6 +347,12 @@ impl Utf8Stream {
         let s = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         s
+    }
+}
+
+impl Default for Utf8Stream {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

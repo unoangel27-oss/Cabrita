@@ -479,6 +479,7 @@ mod tests {
             route: None,
             density: None,
             subs: Vec::new(),
+            part: 0,
         }
     }
 
@@ -514,6 +515,7 @@ mod tests {
             route: None,
             density: None,
             subs: Vec::new(),
+            part: 0,
         };
         // 10 bytes = 2 bloques de 4 + 2 bytes de resto: no se pueden hacer 3
         // cortes sin romper un bloque, así que salen 2 parámetros.

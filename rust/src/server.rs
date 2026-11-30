@@ -1,10 +1,10 @@
 //! Servidor HTTP compatible OpenAI y GUI embebida de Cabrita.
 //!
-//! Modelo de concurrencia: un solo hilo atiende una conexión detrás de otra. El
-//! modelo usa `RefCell` y no necesita sincronización, pero una petición lenta
-//! retrasa a la siguiente; por eso cada socket lleva un tiempo máximo de espera
-//! ([`IO_TIMEOUT`]) que cierra al cliente ocioso o atascado. Para servir a varios
-//! clientes a la vez hay que levantar varias instancias.
+//! Modelo de concurrencia: cada conexión se atiende en su propio hilo. Hay una
+//! sesión por modelo protegida por un `Mutex`: dos modelos distintos responden a
+//! la vez y las peticiones al mismo modelo se serializan. Cada socket lleva un
+//! tiempo máximo de espera ([`IO_TIMEOUT`]) que cierra al cliente ocioso o
+//! atascado. El `.mem` se escribe en serie con otro `Mutex` para no pisarse.
 //!
 //! Seguridad: con `--api-key`, tanto `/v1/*` como `/api/*` exigen
 //! `Authorization: Bearer`; solo `/` y `/health` quedan abiertos. CORS se limita
@@ -20,7 +20,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -31,6 +32,7 @@ use crate::error::{Error, Result};
 use crate::model::rss_bytes;
 use crate::router::{ActivatedWorld, Activation, TinyRouter, WorldTaxonomy};
 use crate::routes::{build_plan, expert_mask_for};
+use crate::tokenizer::ChatMessage;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// Espera máxima por lectura o escritura de un socket: un cliente que abre TCP
@@ -81,6 +83,7 @@ const $ = (id) => document.getElementById(id);
 const API_KEY = __CABRITA_API_KEY__;
 const esc = (s) => String(s).replace(/[<>&"']/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
 let history = [];
+let currentModel = '';
 async function j(url, opts){
   opts = opts || {};
   const headers = Object.assign({}, opts.headers);
@@ -90,7 +93,7 @@ async function j(url, opts){
   return r.json();
 }
 async function load(){
-  const s=await j('/api/status'); $('status').textContent=`${esc(s.model)} · ${esc(s.density)} · ${esc(s.ctx)} ctx · ${esc(s.rss_mb.toFixed(0))} MB`;
+  const s=await j('/api/status'); currentModel=s.model; $('status').textContent=`${esc(s.model)} · ${esc(s.density)} · ${esc(s.ctx)} ctx · ${esc(s.rss_mb.toFixed(0))} MB`;
   const w=await j('/api/worlds'); const box=$('worlds'); box.innerHTML='';
   if(!w.worlds.length){box.innerHTML='<p class="muted">No taxonomy loaded.</p>';return}
   for(const world of w.worlds){
@@ -110,7 +113,7 @@ async function send(){
   history.push({role:'user',content:text}); render();
   $('send').disabled=true;
   try{
-    const r=await j('/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'cabrita',messages:history,max_tokens:128})});
+    const r=await j('/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:currentModel,messages:history,max_tokens:128})});
     const content=r.choices[0].message.content; history.push({role:'assistant',content}); render();
     $('meta').textContent=JSON.stringify(r.usage,null,2);
   }catch(e){$('meta').textContent=String(e)}
@@ -132,12 +135,49 @@ struct Request {
 }
 
 struct ServerState {
-    session: ChatSession,
-    model_name: String,
+    /// Una sesión por modelo, compartida entre hilos: dos modelos distintos
+    /// atienden a la vez; las peticiones al mismo modelo se serializan.
+    sessions: std::collections::BTreeMap<String, Arc<Mutex<ChatSession>>>,
+    default_model: String,
     taxonomy: Option<WorldTaxonomy>,
     api_key: Option<String>,
     tls: bool,
     started: Instant,
+    memory_path: Option<PathBuf>,
+    /// Serializa las escrituras del `.mem` entre peticiones concurrentes.
+    memory_lock: Mutex<()>,
+}
+
+impl ServerState {
+    fn default_session(&self) -> std::sync::MutexGuard<'_, ChatSession> {
+        self.sessions
+            .get(&self.default_model)
+            .expect("default model always loaded")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn session_mut(
+        &self,
+        model: Option<&str>,
+    ) -> std::result::Result<std::sync::MutexGuard<'_, ChatSession>, String> {
+        let name = model
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&self.default_model);
+        match self.sessions.get(name) {
+            Some(session) => Ok(session.lock().unwrap_or_else(|e| e.into_inner())),
+            None => {
+                let available = self.sessions.keys().cloned().collect::<Vec<_>>().join(", ");
+                Err(format!(
+                    "modelo '{name}' no cargado; disponibles: {available}"
+                ))
+            }
+        }
+    }
+
+    fn model_names(&self) -> Vec<String> {
+        self.sessions.keys().cloned().collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -420,20 +460,42 @@ fn gen_options(
     }
 }
 
+fn save_server_memory(state: &ServerState) {
+    if let Some(path) = &state.memory_path {
+        let _write = state.memory_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let session = state.default_session();
+        if let Err(e) = crate::memory::save_chat(path, session.system(), session.messages()) {
+            eprintln!("aviso: no se pudo guardar memoria {}: {e}", path.display());
+        }
+    }
+}
 fn chat_completion<S: Write>(
     stream: &mut S,
     cors: Option<&str>,
-    state: &mut ServerState,
+    state: &ServerState,
     req: ChatRequest,
 ) -> Result<()> {
+    let requested_model = req.model.clone();
+    let model_name = {
+        let name = requested_model.as_deref().filter(|m| !m.is_empty());
+        match name {
+            Some(n) if state.sessions.contains_key(n) => n.to_string(),
+            Some(n) => {
+                let available = state.model_names().join(", ");
+                return json_error(
+                    stream,
+                    cors,
+                    "404 Not Found",
+                    &format!("modelo '{n}' no cargado; disponibles: {available}"),
+                );
+            }
+            None => state.default_model.clone(),
+        }
+    };
+
     let msgs = messages(&req);
     if msgs.is_empty() {
-        return json_error(
-            stream,
-            cors,
-            "400 Bad Request",
-            "messages no puede estar vacío",
-        );
+        return json_error(stream, cors, "400 Bad Request", "no hay mensajes");
     }
     let stream_mode = req.stream.unwrap_or(false);
     let opts = gen_options(
@@ -444,10 +506,7 @@ fn chat_completion<S: Write>(
         stream_mode,
     );
     let id = format!("chatcmpl-{}", now_secs());
-    let model = req
-        .model
-        .clone()
-        .unwrap_or_else(|| state.model_name.clone());
+    let model = model_name.clone();
     if stream_mode {
         write_headers(
             stream,
@@ -461,20 +520,26 @@ fn chat_completion<S: Write>(
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
         });
         write!(stream, "data: {}\n\n", serde_json::to_string(&first)?)?;
-        let mut error = None;
-        let result = state.session.respond_chat(&msgs, &opts, |piece| {
+        stream.flush()?;
+
+        let mut error: Option<Error> = None;
+        let result = {
+            let mut session = state.session_mut(Some(&model_name)).unwrap();
+            session.respond_chat(&msgs, &opts, |piece| {
+            if error.is_some() { return; }
             let chunk = json!({
                 "id": id, "object": "chat.completion.chunk", "created": now_secs(), "model": model,
                 "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
             });
-            if let Ok(text) = serde_json::to_string(&chunk) {
-                if write!(stream, "data: {text}\n\n").is_err() || stream.flush().is_err() {
-                    error = Some(Error::new("el cliente cerró el stream"));
-                }
+            let line = format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string()));
+            if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                error = Some(Error::new("el cliente cerró el stream"));
             }
-        });
+            })
+        };
         match result {
             Ok((_, metrics)) => {
+                save_server_memory(state);
                 let last = json!({
                     "id": id, "object": "chat.completion.chunk", "created": now_secs(), "model": model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
@@ -486,30 +551,37 @@ fn chat_completion<S: Write>(
                 Ok(())
             }
             Err(e) => {
-                if let Some(err) = error {
-                    return Err(err);
-                }
-                write!(
-                    stream,
-                    "data: {}\n\n",
-                    serde_json::to_string(&json!({"error": {"message": e.to_string()}}))?
-                )?;
+                let err = json!({"error": {"message": e.to_string()}});
+                let _ = write!(stream, "data: {}\n\n", serde_json::to_string(&err)?);
                 Ok(())
             }
         }
     } else {
-        match state.session.respond_chat(&msgs, &opts, |_| {}) {
-            Ok((content, metrics)) => write_json(
-                stream,
-                cors,
-                "200 OK",
-                &json!({
-                    "id": id, "object": "chat.completion", "created": now_secs(), "model": model,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": metrics.prompt_tokens, "completion_tokens": metrics.generated_tokens, "total_tokens": metrics.prompt_tokens + metrics.generated_tokens}
-                }),
-            ),
-            Err(e) => json_error(stream, cors, "500 Internal Server Error", &e.to_string()),
+        let result = {
+            let mut session = state.session_mut(Some(&model_name)).unwrap();
+            session.respond_chat(&msgs, &opts, |_| {})
+        };
+        match result {
+            Ok((content, metrics)) => {
+                save_server_memory(state);
+                write_json(
+                    stream,
+                    cors,
+                    "200 OK",
+                    &json!({
+                        "id": id,
+                        "object": "chat.completion",
+                        "created": now_secs(),
+                        "model": model,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": metrics.prompt_tokens, "completion_tokens": metrics.generated_tokens, "total_tokens": metrics.prompt_tokens+metrics.generated_tokens}
+                    }),
+                )
+            }
+            Err(e) => {
+                save_server_memory(state);
+                json_error(stream, cors, "500 Internal Server Error", &e.to_string())
+            }
         }
     }
 }
@@ -517,16 +589,30 @@ fn chat_completion<S: Write>(
 fn text_completion<S: Write>(
     stream: &mut S,
     cors: Option<&str>,
-    state: &mut ServerState,
+    state: &ServerState,
     req: CompletionRequest,
 ) -> Result<()> {
-    let model = req
-        .model
-        .clone()
-        .unwrap_or_else(|| state.model_name.clone());
-    let msgs = vec![crate::tokenizer::ChatMessage {
+    let requested_model = req.model.clone();
+    let model_name = {
+        let name = requested_model.as_deref().filter(|m| !m.is_empty());
+        match name {
+            Some(n) if state.sessions.contains_key(n) => n.to_string(),
+            Some(n) => {
+                let available = state.model_names().join(", ");
+                return json_error(
+                    stream,
+                    cors,
+                    "404 Not Found",
+                    &format!("modelo '{n}' no cargado; disponibles: {available}"),
+                );
+            }
+            None => state.default_model.clone(),
+        }
+    };
+    let model = model_name.clone();
+    let msgs = vec![ChatMessage {
         role: crate::tokenizer::Role::User,
-        content: req.prompt,
+        content: req.prompt.clone(),
     }];
     let stream_mode = req.stream.unwrap_or(false);
     let opts = gen_options(
@@ -537,6 +623,7 @@ fn text_completion<S: Write>(
         stream_mode,
     );
     let id = format!("cmpl-{}", now_secs());
+
     if stream_mode {
         write_headers(
             stream,
@@ -545,57 +632,89 @@ fn text_completion<S: Write>(
             "text/event-stream",
             &[("Cache-Control", "no-cache")],
         )?;
-        let result = state.session.respond_chat(&msgs, &opts, |piece| {
-            let chunk = json!({
-                "id": id, "object": "text_completion", "created": now_secs(), "model": model,
-                "choices": [{"index": 0, "text": piece, "finish_reason": null}]
-            });
-            if let Ok(text) = serde_json::to_string(&chunk) {
-                let _ = write!(stream, "data: {text}\n\n");
-                let _ = stream.flush();
-            }
-        });
+        let mut error: Option<Error> = None;
+        let result = {
+            let mut session = state.session_mut(Some(&model_name)).unwrap();
+            session.respond_chat(&msgs, &opts, |piece| {
+                if error.is_some() {
+                    return;
+                }
+                let chunk = json!({
+                    "id": id, "object": "text_completion", "created": now_secs(), "model": model,
+                    "choices": [{"index": 0, "text": piece, "finish_reason": null}]
+                });
+                let line = format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string())
+                );
+                if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                    error = Some(Error::new("el cliente cerró el stream"));
+                }
+            })
+        };
         match result {
-            Ok(_) => {
+            Ok((_, metrics)) => {
+                save_server_memory(state);
                 let last = json!({
                     "id": id, "object": "text_completion", "created": now_secs(), "model": model,
-                    "choices": [{"index": 0, "text": "", "finish_reason": "stop"}]
+                    "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": metrics.prompt_tokens, "completion_tokens": metrics.generated_tokens, "total_tokens": metrics.prompt_tokens + metrics.generated_tokens}
                 });
                 write!(stream, "data: {}\n\n", serde_json::to_string(&last)?)?;
                 write!(stream, "data: [DONE]\n\n")?;
                 stream.flush()?;
                 Ok(())
             }
-            Err(e) => json_error(stream, cors, "500 Internal Server Error", &e.to_string()),
+            Err(e) => {
+                let err = json!({"error": {"message": e.to_string()}});
+                let _ = write!(stream, "data: {}\n\n", serde_json::to_string(&err)?);
+                Ok(())
+            }
         }
     } else {
-        match state.session.respond_chat(&msgs, &opts, |_| {}) {
-            Ok((text, metrics)) => write_json(
-                stream,
-                cors,
-                "200 OK",
-                &json!({
-                    "id": id, "object": "text_completion", "created": now_secs(), "model": model,
-                    "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": metrics.prompt_tokens, "completion_tokens": metrics.generated_tokens, "total_tokens": metrics.prompt_tokens + metrics.generated_tokens}
-                }),
-            ),
-            Err(e) => json_error(stream, cors, "500 Internal Server Error", &e.to_string()),
+        let result = {
+            let mut session = state.session_mut(Some(&model_name)).unwrap();
+            session.respond_chat(&msgs, &opts, |_| {})
+        };
+        match result {
+            Ok((text, metrics)) => {
+                save_server_memory(state);
+                write_json(
+                    stream,
+                    cors,
+                    "200 OK",
+                    &json!({
+                        "id": id,
+                        "object": "text_completion",
+                        "created": now_secs(),
+                        "model": model,
+                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": metrics.prompt_tokens, "completion_tokens": metrics.generated_tokens, "total_tokens": metrics.prompt_tokens+metrics.generated_tokens}
+                    }),
+                )
+            }
+            Err(e) => {
+                save_server_memory(state);
+                json_error(stream, cors, "500 Internal Server Error", &e.to_string())
+            }
         }
     }
 }
 
 fn status_json(state: &ServerState) -> Value {
-    let cfg = state.session.model.config();
+    let session = state.default_session();
+    let cfg = session.model.config();
     json!({
-        "model": state.model_name,
-        "density": state.session.model.density(),
-        "payload_bytes": state.session.model.payload_len(),
+        "model": state.default_model.clone(),
+        "density": session.model.density(),
+        "payload_bytes": session.model.payload_len(),
         "hidden": cfg.hidden, "layers": cfg.layers, "heads": cfg.heads,
         "kv_heads": cfg.kv_heads, "experts": cfg.experts, "top_k": cfg.top_k,
-        "ctx": state.session.cache.capacity(),
+        "ctx": session.cache.capacity(),
         "rss_mb": rss_bytes() as f64 / (1024.0 * 1024.0),
         "uptime_s": state.started.elapsed().as_secs(),
+        "models": state.model_names(),
+        "default_model": state.default_model,
     })
 }
 
@@ -616,12 +735,15 @@ fn worlds_json(state: &ServerState) -> Value {
     }
 }
 
-fn deploy_world(state: &mut ServerState, req: DeployRequest) -> Result<Value> {
+fn deploy_world(state: &ServerState, req: DeployRequest) -> Result<Value> {
     let tax = state
         .taxonomy
         .as_ref()
         .ok_or_else(|| Error::new("no hay taxonomía de mundos cargada"))?;
-    let cfg = state.session.model.config().clone();
+    let cfg = {
+        let session = state.default_session();
+        session.model.config().clone()
+    };
     let mask = expert_mask_for(tax, &req.worlds, cfg.layers, cfg.experts)?;
     let worlds: Vec<ActivatedWorld> = tax
         .worlds
@@ -641,16 +763,17 @@ fn deploy_world(state: &mut ServerState, req: DeployRequest) -> Result<Value> {
         warning: None,
         probabilities: Vec::new(),
     };
+    let mut session = state.default_session();
     let plan = build_plan(
         tax,
         &activation,
-        &state.session.model.ukj.header.routes,
-        state.session.model.tensor_infos(),
+        session.model.routes(),
+        session.model.tensor_infos(),
         cfg.experts,
-        state.session.model.payload_len(),
+        session.model.payload_len(),
     )?;
-    let stats = state.session.model.load_plan(&plan);
-    state.session.model.set_expert_mask(Some(mask.clone()))?;
+    let stats = session.model.load_plan(&plan);
+    session.model.set_expert_mask(Some(mask.clone()))?;
     let experts_per_layer = mask
         .iter()
         .map(|bits| (0..cfg.experts).filter(|e| bits & (1u64 << e) != 0).count())
@@ -687,7 +810,7 @@ fn retrain_json(state: &ServerState) -> Result<Value> {
     }))
 }
 
-fn handle<S: Read + Write>(stream: &mut S, state: &mut ServerState) -> Result<()> {
+fn handle<S: Read + Write>(stream: &mut S, state: &ServerState) -> Result<()> {
     let Some(req) = read_request(stream)? else {
         return Ok(());
     };
@@ -729,15 +852,17 @@ fn handle<S: Read + Write>(stream: &mut S, state: &mut ServerState) -> Result<()
             Ok(value) => write_json(stream, cors, "200 OK", &value),
             Err(e) => json_error(stream, cors, "400 Bad Request", &e.to_string()),
         },
-        ("GET", "/v1/models") => write_json(
-            stream,
-            cors,
-            "200 OK",
-            &json!({
-                "object": "list",
-                "data": [{"id": state.model_name, "object": "model", "owned_by": "cabrita", "created": now_secs()}]
-            }),
-        ),
+        ("GET", "/v1/models") => {
+            let data: Vec<_> = state.model_names().iter().map(|id| {
+                json!({"id": id, "object": "model", "owned_by": "cabrita", "created": now_secs()})
+            }).collect();
+            write_json(
+                stream,
+                cors,
+                "200 OK",
+                &json!({"object": "list", "data": data}),
+            )
+        }
         ("POST", "/v1/chat/completions") => {
             let body: ChatRequest = serde_json::from_slice(&req.body)
                 .map_err(|e| Error::new(format!("JSON inválido: {e}")))?;
@@ -776,7 +901,7 @@ fn tls_config(cert: &Path, key: &Path) -> Result<Arc<rustls::ServerConfig>> {
 }
 
 pub struct ServeOptions {
-    pub model: PathBuf,
+    pub models: Vec<PathBuf>,
     pub addr: String,
     pub ctx: usize,
     pub worlds: Option<PathBuf>,
@@ -784,63 +909,120 @@ pub struct ServeOptions {
     pub verify_payload: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// Archivo .mem para persistir estado entre peticiones (por defecto ~/.cabrita/memory.mem)
+    pub memory: Option<PathBuf>,
+    /// Desactiva la memoria persistente para esta sesión
+    pub no_memory: bool,
 }
 
 pub fn serve(opts: ServeOptions) -> Result<()> {
-    let model = crate::model::OlmoeModel::open_with_verify(
-        &opts.model,
-        opts.verify_payload,
-        opts.verify_payload,
-    )?;
-    let model_name = model.ukj.model_id().to_string();
-    let session = ChatSession::new(model, opts.ctx, None)?;
-    let taxonomy = find_taxonomy(opts.worlds.as_deref());
-    let tls = match (opts.tls_cert.as_deref(), opts.tls_key.as_deref()) {
+    if opts.models.is_empty() {
+        return Err(Error::new("se requiere al menos un modelo"));
+    }
+    let mut sessions: std::collections::BTreeMap<String, Arc<Mutex<ChatSession>>> =
+        std::collections::BTreeMap::new();
+    let mut default_model = String::new();
+
+    for (i, model_path) in opts.models.iter().enumerate() {
+        let model = crate::model::OlmoeModel::open_with_verify(
+            model_path,
+            opts.verify_payload,
+            opts.verify_payload,
+        )?;
+        let model_name = model.ukj.model_id().to_string();
+        let stem = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string();
+        let mut name = if model_name.is_empty() {
+            stem
+        } else {
+            model_name
+        };
+        if sessions.contains_key(&name) {
+            name = format!("{name}-{i}");
+        }
+        let mut session = ChatSession::new(model, opts.ctx, None)?;
+        // Cargar memoria persistida solo para el modelo por defecto (primero).
+        if i == 0 && !opts.no_memory {
+            let mem_path = crate::memory::resolve_path(opts.memory.as_deref())?;
+            if mem_path.exists() {
+                if let Ok(mem) = crate::memory::load_optional(&mem_path) {
+                    if !mem.is_empty() {
+                        let system = mem.system.clone().or(session.system.clone());
+                        session.restore_memory(mem.messages.clone(), system);
+                        eprintln!(
+                            "memoria: {} mensajes restaurados desde {}",
+                            mem.messages.len(),
+                            mem_path.display()
+                        );
+                    }
+                }
+            }
+        }
+        if i == 0 {
+            default_model = name.clone();
+        }
+        sessions.insert(name, Arc::new(Mutex::new(session)));
+    }
+
+    let memory_path = if opts.no_memory {
+        None
+    } else {
+        Some(crate::memory::resolve_path(opts.memory.as_deref())?)
+    };
+
+    let tls = match (&opts.tls_cert, &opts.tls_key) {
         (Some(cert), Some(key)) => Some(tls_config(cert, key)?),
         (None, None) => None,
-        _ => return Err(Error::new("para HTTPS pasa --tls-cert y --tls-key juntos")),
+        _ => return Err(Error::new("--tls-cert y --tls-key deben usarse juntos")),
     };
-    let state = ServerState {
-        session,
-        model_name,
+
+    let taxonomy = find_taxonomy(opts.worlds.as_deref());
+
+    let state = Arc::new(ServerState {
+        sessions,
+        default_model: default_model.clone(),
         taxonomy,
         api_key: opts.api_key,
         tls: tls.is_some(),
         started: Instant::now(),
-    };
+        memory_path,
+        memory_lock: Mutex::new(()),
+    });
+
     let listener = TcpListener::bind(&opts.addr)
         .map_err(|e| Error::new(format!("no se puede escuchar en {}: {e}", opts.addr)))?;
     let scheme = if tls.is_some() { "https" } else { "http" };
+    let names = state.model_names().join(", ");
     eprintln!(
-        "Cabrita: {} en {scheme}://{} · GUI y API OpenAI",
-        state.model_name, opts.addr
+        "Cabrita: [{names}] en {scheme}://{} · GUI y API OpenAI",
+        opts.addr
     );
-    let mut state = state;
     for incoming in listener.incoming() {
+        let state = Arc::clone(&state);
+        let tls = tls.clone();
         match incoming {
             Ok(mut stream) => {
-                // Un cliente ocioso o atascado se cierra en vez de bloquear la GUI y la API.
-                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                if let Some(config) = &tls {
-                    match rustls::ServerConnection::new(config.clone()) {
-                        Ok(conn) => {
-                            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-                            if let Err(e) = handle(&mut tls_stream, &mut state) {
-                                eprintln!("https: {e}");
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                    let result = if let Some(cfg) = &tls {
+                        match rustls::ServerConnection::new(cfg.clone()) {
+                            Ok(conn) => {
+                                let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                                handle(&mut tls_stream, &state)
                             }
+                            Err(e) => Err(Error::new(format!("TLS handshake: {e}"))),
                         }
-                        Err(e) => eprintln!("https: TLS: {e}"),
+                    } else {
+                        handle(&mut stream, &state)
+                    };
+                    if let Err(e) = result {
+                        eprintln!("http: {e}");
                     }
-                } else if let Err(e) = handle(&mut stream, &mut state) {
-                    let _ = json_error(
-                        &mut stream,
-                        None,
-                        "500 Internal Server Error",
-                        &e.to_string(),
-                    );
-                    eprintln!("http: {e}");
-                }
+                });
             }
             Err(e) => eprintln!("http: conexión fallida: {e}"),
         }

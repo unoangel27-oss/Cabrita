@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any, Optional
 
-from .convert import convert_gguf
+from .convert import convert_gguf, split_ukj
 from .format import UkjError
 from .inspect import format_summary, inspect_ukj, verify_ukj
 from .subs import ensure_subs, extract_subs, verify_subs
@@ -132,6 +132,25 @@ def cmd_subs(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def cmd_split(args: argparse.Namespace) -> int:
+    log = (lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr))
+    try:
+        paths = split_ukj(
+            args.file,
+            args.partes,
+            output_dir=args.output_dir,
+            log=log,
+        )
+    except (UkjError, ValueError, OSError) as exc:
+        return _err(str(exc))
+    if args.json:
+        _print_json({"parts": paths})
+    else:
+        for path in paths:
+            print(path)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ukj-convert",
@@ -161,6 +180,14 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("-q", "--quiet", action="store_true")
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_convert)
+
+    sp = sub.add_parser("split", help="divide un .ukj en N partes válidas (sharding v2)")
+    sp.add_argument("file", help="archivo .ukj completo")
+    sp.add_argument("partes", type=int, help="número de partes (>= 1)")
+    sp.add_argument("-o", "--output-dir", help="directorio de salida")
+    sp.add_argument("-q", "--quiet", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_split)
 
     i = sub.add_parser("inspect", help="rutas, tensores, operadores, densidades y checksums")
     i.add_argument("file")

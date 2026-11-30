@@ -21,63 +21,87 @@ fn fmt_bytes(n: u64) -> String {
     format!("{n} B")
 }
 
+fn human(n: u64) -> String {
+    fmt_bytes(n)
+}
+
 pub fn inspect_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Value {
     let h = &ukj.header;
-    let nsubs: usize = h.tensors.iter().map(|t| t.subs.len()).sum();
+    let total_parts = h.partes.unwrap_or(1);
+
+    // Para modelos sharded, agrega conteos globales desde todas las partes.
+    let (tensor_count, route_count, subs_count) = if total_parts > 1 {
+        match crate::reader::discover_part_paths(ukj.path(), total_parts) {
+            Ok(paths) => {
+                let mut tensor_names: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut route_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut nsubs: usize = 0;
+                let mut ok_all = true;
+                for p in paths {
+                    match UkjFile::open(&p, false, false) {
+                        Ok(part) => {
+                            for t in &part.header.tensors {
+                                tensor_names.insert(t.name.clone());
+                                nsubs += t.subs.len();
+                            }
+                            for r in &part.header.routes {
+                                route_ids.insert(r.id.clone());
+                            }
+                        }
+                        Err(_) => {
+                            ok_all = false;
+                        }
+                    }
+                }
+                if ok_all {
+                    (tensor_names.len(), route_ids.len(), nsubs)
+                } else {
+                    let nsubs_primary: usize = h.tensors.iter().map(|t| t.subs.len()).sum();
+                    (h.tensors.len(), h.routes.len(), nsubs_primary)
+                }
+            }
+            Err(_) => {
+                let nsubs_primary: usize = h.tensors.iter().map(|t| t.subs.len()).sum();
+                (h.tensors.len(), h.routes.len(), nsubs_primary)
+            }
+        }
+    } else {
+        let nsubs_primary: usize = h.tensors.iter().map(|t| t.subs.len()).sum();
+        (h.tensors.len(), h.routes.len(), nsubs_primary)
+    };
+
     let size = fs::metadata(ukj.path()).map(|m| m.len()).unwrap_or(0);
-    let operators: Vec<&str> = h
-        .operators
-        .iter()
-        .filter_map(|o| o.get("name").and_then(|v| v.as_str()))
-        .collect();
-    let mut report = json!({
-        "ok": true,
-        "path": ukj.path().display().to_string(),
+    let ok = match subs {
+        Some(s) => s.ok,
+        None => true,
+    };
+
+    let mut report = serde_json::json!({
+        "file": ukj.path().display().to_string(),
+        "size": human(size),
+        "size_bytes": size,
         "format": h.format,
         "version": h.version,
         "model_id": h.model.id,
-        "model_name": h.model.name,
-        "architecture": h.model.architecture,
-        "quantization": h.model.quantization,
-        "parameter_count": h.model.parameter_count,
-        "tensor_count": h.tensors.len(),
-        "route_count": h.routes.len(),
-        "subparameter_count": nsubs,
-        "default_density": h.densities.default,
-        "operators": operators,
-        "payload_bytes": ukj.container.payload_len,
-        "payload_sha256": ukj.container.payload_sha,
-        "header_sha256": ukj.container.header_sha,
-        "file_sha256": ukj.container.file_sha,
-        "size": size,
-        "checks": {
-            "header_sha256": true,
-            "trailer": true,
-            "payload_sha256": deep,
-        },
-        "header": h,
-    });
-    if let Some(s) = subs {
-        report["subs"] = serde_json::to_value(s).unwrap_or(Value::Null);
-    }
-    report
-}
-
-pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Value {
-    let ok = subs.map(|s| s.ok).unwrap_or(true);
-    let mut report = json!({
-        "ok": ok,
-        "path": ukj.path().display().to_string(),
-        "model_id": ukj.header.model.id,
-        "tensor_count": ukj.header.tensors.len(),
+        "partes": h.partes,
+        "parte": h.parte,
+        "tensor_count": tensor_count,
+        "tensors_count": tensor_count,
+        "route_count": route_count,
+        "routes_count": route_count,
+        "subs_count": subs_count,
+        "subparameter_count": subs_count,
+        "densities_count": h.densities.allowed.len(),
+        "operators_count": h.operators.len(),
+        "tensor_count": tensor_count,
         "payload_bytes": ukj.container.payload_len,
         "checks": {
             "magic": true,
             "version": true,
             "header_json": true,
             "header_sha256": true,
-            "tensor_index": true,
-            "routes": true,
             "operators": true,
             "densities": true,
             "trailer": true,
@@ -89,6 +113,65 @@ pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Va
         report["subs"] = serde_json::to_value(s).unwrap_or(Value::Null);
     }
     report
+}
+pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Value {
+    let h = &ukj.header;
+    let total_parts = h.partes.unwrap_or(1);
+    let (tensor_count, route_count) = if total_parts > 1 {
+        match crate::reader::discover_part_paths(ukj.path(), total_parts) {
+            Ok(paths) => {
+                let mut tensor_names: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut route_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut ok_all = true;
+                for p in paths {
+                    match UkjFile::open(&p, false, false) {
+                        Ok(part) => {
+                            for t in &part.header.tensors {
+                                tensor_names.insert(t.name.clone());
+                            }
+                            for r in &part.header.routes {
+                                route_ids.insert(r.id.clone());
+                            }
+                        }
+                        Err(_) => {
+                            ok_all = false;
+                        }
+                    }
+                }
+                if ok_all {
+                    (tensor_names.len(), route_ids.len())
+                } else {
+                    (h.tensors.len(), h.routes.len())
+                }
+            }
+            Err(_) => (h.tensors.len(), h.routes.len()),
+        }
+    } else {
+        (h.tensors.len(), h.routes.len())
+    };
+
+    let ok_subs = subs.map(|s| s.ok).unwrap_or(true);
+    let ok = ok_subs;
+    json!({
+        "ok": ok,
+        "file": ukj.path().display().to_string(),
+        "model_id": h.model.id,
+        "tensor_count": tensor_count,
+        "route_count": route_count,
+        "payload_bytes": ukj.container.payload_len,
+        "checks": {
+            "magic": true,
+            "version": true,
+            "header_json": true,
+            "header_sha256": true,
+            "trailer": true,
+            "payload_sha256": deep,
+            "subs": ok_subs,
+        },
+        "message": if ok { "UKJ válido" } else { "el .subs no es válido" },
+    })
 }
 
 pub fn format_summary(report: &Value, show_tensors: bool) -> String {
@@ -122,6 +205,12 @@ pub fn format_summary(report: &Value, show_tensors: bool) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("?");
     out.push_str(&format!("payload {} · sha256 {sha}\n", fmt_bytes(payload)));
+    if let Some(partes) = report.get("partes").and_then(|v| v.as_u64()) {
+        if partes > 1 {
+            let parte = report.get("parte").and_then(|v| v.as_u64()).unwrap_or(0);
+            out.push_str(&format!("parte {parte}/{partes} (sharding v2)\n"));
+        }
+    }
     let routes = report
         .get("route_count")
         .and_then(|v| v.as_u64())

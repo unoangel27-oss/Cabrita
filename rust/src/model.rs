@@ -417,15 +417,34 @@ impl OlmoeModel {
                     base
                 )));
             }
+            // Validar coherencia de qt entre fragmentos del mismo grupo continued
+            let first_qt = &tensors[&frags[0].3].qt;
+            for (i, (_, _offset, _nbytes, name)) in frags.iter().enumerate() {
+                let t = &tensors[name];
+                if t.qt != *first_qt {
+                    return Err(Error::new(format!(
+                        "grupo continued '{}': fragment {} tiene qt inconsistente ({:?} vs {:?})",
+                        base, i, t.qt, first_qt
+                    )));
+                }
+            }
             let first = &tensors[&frags[0].3];
             let mut expected = first.offset;
             let mut total = 0u64;
+            let mut contiguo = true;
             for (_, offset, nbytes, _) in &frags {
                 if *offset != expected {
+                    contiguo = false;
                     break;
                 }
                 expected += *nbytes;
                 total += *nbytes;
+            }
+            if !contiguo {
+                return Err(Error::new(format!(
+                    "grupo continued '{}' no contiguo: los fragmentos deben ser contiguos en offset y nbytes",
+                    base
+                )));
             }
             if total != expected - first.offset {
                 continue;

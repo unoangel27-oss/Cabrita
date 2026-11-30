@@ -1,0 +1,2 @@
+[console_scripts]
+ukj-convert = ukj_convert.cli:main

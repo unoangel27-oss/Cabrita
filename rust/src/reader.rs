@@ -1,3 +1,4 @@
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,70 @@ impl UkjFile {
 
     pub fn payload_len(&self) -> u64 {
         self.container.payload_len
+    }
+
+    /// Reconstruye un tensor a partir de sus partes en orden de offset.
+    /// Valida que los fragmentos sean contiguos (sin huecos ni solapes) y devuelve
+    /// los bytes concatenados.
+    pub fn reconstruct(&self, tensor_name: &str) -> Result<Vec<u8>> {
+        let (offset, total) = self.reconstruct_continued(tensor_name)?;
+        let mut out = vec![0u8; total as usize];
+        let mut f = self.container.open_file()?;
+        self.container.copy_range_with(&mut f, offset, total, &mut Cursor::new(&mut out[..]))?;
+        Ok(out)
+    }
+
+    /// Reconstruye un tensor continued desde sus fragmentos mmap,
+    /// validando que los offsets sean contiguos (sin huecos ni solapes).
+    /// Devuelve (offset_inicial, nbytes_totales) o un error si hay inconsistencia.
+    pub fn reconstruct_continued(&self, tensor_name: &str) -> Result<(u64, u64)> {
+        let tensor = self
+            .header
+            .tensors
+            .iter()
+            .find(|t| t.name == tensor_name)
+            .ok_or_else(|| Error::new(format!("tensor '{}' no encontrado", tensor_name)))?;
+        let Some(base) = &tensor.continued_from else {
+            return Err(Error::new(format!(
+                "tensor '{}' no es un tensor continued",
+                tensor_name
+            )));
+        };
+        // Collect fragment offsets/nbytes from header tensors with this continued_from
+        let fragments: Vec<_> = self
+            .header
+            .tensors
+            .iter()
+            .filter(|t| t.continued_from.as_deref() == Some(base))
+            .map(|t| (t.offset, t.nbytes))
+            .collect();
+        if fragments.is_empty() {
+            return Err(Error::new(format!(
+                "grupo continued '{}' sin fragmentos asociados",
+                base
+            )));
+        }
+        // Sort by offset and validate contiguity
+        let mut frags: Vec<(u64, u64)> = fragments;
+        frags.sort_by_key(|(o, _)| *o);
+        let mut expected = frags[0].0;
+        let mut total = 0u64;
+        let mut contiguo = true;
+        for (offset, nbytes) in &frags {
+            if *offset != expected {
+                contiguo = false;
+                break;
+            }
+            expected += *nbytes;
+            total += *nbytes;
+        }
+        if !contiguo {
+            return Err(Error::new(format!(
+                "grupo continued '{}' no contiguo: hay huecos o solapes en los offsets",
+                base
+            )));
+        }
+        Ok((frags[0].0, total))
     }
 
     pub fn model_id(&self) -> &str {

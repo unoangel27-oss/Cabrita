@@ -444,7 +444,7 @@ fn http(addr: &str, method: &str, path: &str, body: Option<&str>) -> String {
 
 /// Espera a que el servidor conteste `/health`.
 fn wait_for_server(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(mut stream) = TcpStream::connect(addr) {
             let _ = write!(

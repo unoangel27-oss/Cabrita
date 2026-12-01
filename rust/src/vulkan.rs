@@ -348,6 +348,9 @@ impl VulkanBackend {
         let blocks = match qt {
             QuantType::Q2K | QuantType::Q3K | QuantType::Q6K => cols / crate::quant::QK_K,
             QuantType::F32 | QuantType::F16 => cols,
+            QuantType::Q4K | QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0 | QuantType::MXFP4 => {
+                return Err(Error::new(format!("Vulkan no soporta {:?} todavía", qt)));
+            }
         };
         let qt_code = match qt {
             QuantType::F32 => 0u32,
@@ -355,6 +358,9 @@ impl VulkanBackend {
             QuantType::Q2K => 10u32,
             QuantType::Q3K => 11u32,
             QuantType::Q6K => 14u32,
+            QuantType::Q4K | QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0 | QuantType::MXFP4 => {
+                return Err(Error::new(format!("Vulkan no soporta {:?} todavía", qt)));
+            }
         };
         let params: [u32; 8] = [
             rows as u32,

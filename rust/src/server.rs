@@ -961,6 +961,12 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
                 }
             }
         }
+        if sessions.contains_key(&name) {
+            return Err(Error::new(format!(
+                "model_id duplicado '{}': dos ficheros declaran el mismo identificador",
+                name
+            )));
+        }
         if i == 0 {
             default_model = name.clone();
         }

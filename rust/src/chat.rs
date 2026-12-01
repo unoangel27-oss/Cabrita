@@ -330,6 +330,9 @@ impl ChatSession {
 
         let mut sampler = Sampler::new(opts);
         let mut stream = Utf8Stream::new();
+        let mut harmony = crate::tokenizer::HarmonyFilter::new(
+            self.model.model_type() == crate::model::ModelType::GptOss,
+        );
         let mut response = String::new();
         let mut generated = 0usize;
         let mut decode_s = 0.0f64;
@@ -355,9 +358,11 @@ impl ChatSession {
                 break;
             }
 
-            let piece = {
+            let piece = if harmony.keep(&self.model.tokenizer, token) {
                 let bytes = self.model.tokenizer.decode_bytes(token);
                 stream.push_bytes(&bytes)
+            } else {
+                String::new()
             };
             if !piece.is_empty() {
                 response.push_str(&piece);

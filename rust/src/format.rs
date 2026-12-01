@@ -78,7 +78,7 @@ pub struct Payload {
     pub source_offset: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub id: String,
     #[serde(default)]
@@ -91,7 +91,7 @@ pub struct Route {
     pub tensors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Densities {
     pub default: String,
     #[serde(default)]

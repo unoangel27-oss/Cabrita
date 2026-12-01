@@ -36,6 +36,8 @@ pub struct Tokenizer {
     eos: u32,
     pub vocab_size: usize,
     pre: Regex,
+    /// gpt-oss usa el formato de chat harmony, no las etiquetas de OLMoE.
+    harmony: bool,
 }
 
 fn bytes_to_unicode() -> ([char; 256], HashMap<char, u8>) {
@@ -115,6 +117,10 @@ impl Tokenizer {
         let (byte_to_char, char_to_byte) = bytes_to_unicode();
         let pre = Regex::new(PRETOKEN)
             .map_err(|e| Error::new(format!("regex de pre-tokenización inválida: {e}")))?;
+        let arch = meta
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         Ok(Self {
             vocab,
             ranks,
@@ -126,6 +132,7 @@ impl Tokenizer {
             eos,
             vocab_size: tokens.len(),
             pre,
+            harmony: arch == "gpt-oss" || arch == "gpt_oss",
         })
     }
 
@@ -268,6 +275,9 @@ impl Tokenizer {
         messages: &[ChatMessage],
         add_generation_prompt: bool,
     ) -> Vec<u32> {
+        if self.harmony {
+            return self.build_prompt_harmony(system, messages, add_generation_prompt);
+        }
         let mut out = vec![self.bos];
         let mut all: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
         if let Some(system) = system {
@@ -295,6 +305,104 @@ impl Tokenizer {
             out.extend(self.encode("<|assistant|>"));
         }
         out
+    }
+
+    /// Plantilla de chat harmony de gpt-oss:
+    /// `<|start|>rol<|message|>texto<|end|>` y `<|start|>assistant` final.
+    fn build_prompt_harmony(
+        &self,
+        system: Option<&str>,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+    ) -> Vec<u32> {
+        const START: u32 = 200006;
+        const END: u32 = 200007;
+        const MESSAGE: u32 = 200008;
+        let default_system = "You are ChatGPT, a large language model trained by OpenAI.\n\
+Knowledge cutoff: 2024-06\n\n\
+Reasoning: low\n\n\
+# Valid channels: analysis, commentary, final. Channel must be included for every message.";
+        let system = system
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_system);
+        let mut out = Vec::new();
+        out.push(START);
+        out.extend(self.encode("system"));
+        out.push(MESSAGE);
+        out.extend(self.encode(system));
+        out.push(END);
+        for m in messages {
+            out.push(START);
+            out.extend(self.encode(match m.role {
+                Role::System => "developer",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+            }));
+            out.push(MESSAGE);
+            out.extend(self.encode(&m.content));
+            out.push(END);
+        }
+        if add_generation_prompt {
+            out.push(START);
+            out.extend(self.encode("assistant"));
+        }
+        out
+    }
+}
+
+/// Filtro de canales harmony: solo deja pasar el contenido del canal
+/// `final`, descartando el razonamiento `analysis` y los marcadores de canal.
+pub struct HarmonyFilter {
+    state: u8,
+    channel: String,
+    enabled: bool,
+}
+
+impl HarmonyFilter {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            state: 0,
+            channel: String::new(),
+            enabled,
+        }
+    }
+
+    /// `true` si el token pertenece al canal final y debe mostrarse.
+    pub fn keep(&mut self, tok: &Tokenizer, id: u32) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        const CHANNEL: u32 = 200005;
+        const MESSAGE: u32 = 200008;
+        const END: u32 = 200007;
+        match self.state {
+            0 => {
+                if id == CHANNEL {
+                    self.state = 1;
+                    self.channel.clear();
+                }
+                false
+            }
+            1 => {
+                if id == MESSAGE {
+                    self.state = if self.channel.trim() == "final" { 2 } else { 0 };
+                    false
+                } else {
+                    self.channel
+                        .push_str(&String::from_utf8_lossy(&tok.decode_bytes(id)));
+                    false
+                }
+            }
+            _ => {
+                if id == END {
+                    self.state = 0;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
     }
 }
 

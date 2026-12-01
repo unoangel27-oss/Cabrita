@@ -370,10 +370,12 @@ def validate_header(header: Dict[str, Any], payload_len: int | None = None) -> N
     if partes is not None:
         if not isinstance(partes, int) or partes < 1:
             raise UkjError("el campo 'partes' debe ser un entero >= 1")
+        if partes > 12:
+            raise UkjError("el campo 'partes' excede el límite práctico de 12")
         if partes > 1:
             if not isinstance(parte, int) or parte < 1 or parte > partes:
                 raise UkjError(
-                    f"el campo 'parte' ({parte!r}) debe ser un entero entre 1 y {partes}"
+                    f"el campo 'parte' debe ser un entero entre 1 y {partes}"
                 )
         elif parte is not None and parte != 1:
             raise UkjError("el campo 'parte' debe ser 1 cuando 'partes' es 1")

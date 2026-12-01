@@ -57,6 +57,9 @@ pub struct OlmoeConfig {
     pub eps: f32,
     pub rope_theta: f32,
     pub context: usize,
+    pub rope_scaling_type: String,
+    pub rope_scaling_factor: f32,
+    pub rope_scaling_original_context: usize,
     inv_freq: Vec<f32>,
 }
 
@@ -131,9 +134,229 @@ impl OlmoeConfig {
             eps,
             rope_theta,
             context,
+            rope_scaling_type: "none".to_string(),
+            rope_scaling_factor: 1.0,
+            rope_scaling_original_context: context,
             inv_freq,
         })
     }
+}
+
+impl GptOssConfig {
+    pub fn from_header(header: &Header) -> Result<Self> {
+        let meta = header
+            .model
+            .metadata
+            .as_object()
+            .ok_or_else(|| Error::new("la cabecera no contiene model.metadata"))?;
+        let arch = meta
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if arch != "gpt-oss" && arch != "gpt_oss" {
+            return Err(Error::new(format!(
+                "arquitectura '{arch}' no soportada por el motor GptOss"
+            )));
+        }
+        let hidden = meta_u64(meta, "gpt-oss.embedding_length")?;
+        let layers = meta_u64(meta, "gpt-oss.block_count")?;
+        let heads = meta_u64(meta, "gpt-oss.attention.head_count")?;
+        let kv_heads = meta_u64(meta, "gpt-oss.attention.head_count_kv")?;
+        let intermediate = meta_u64(meta, "gpt-oss.feed_forward_length")?;
+        let experts = meta_u64(meta, "gpt-oss.expert_count")?;
+        let top_k = meta_u64(meta, "gpt-oss.expert_used_count")?;
+        let context = meta_u64(meta, "gpt-oss.context_length")?;
+        let vocab = meta
+            .get("tokenizer.ggml.tokens")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if vocab == 0 {
+            return Err(Error::new("la cabecera no declara el vocabulario"));
+        }
+        if heads == 0 || hidden % heads != 0 {
+            return Err(Error::new("head_count incompatible con hidden_size"));
+        }
+        if kv_heads == 0 || kv_heads > heads || heads % kv_heads != 0 {
+            return Err(Error::new("head_count_kv inválido"));
+        }
+        let head_dim = meta
+            .get("gpt-oss.attention.key_length")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(hidden / heads);
+        let sliding_window = meta
+            .get("gpt-oss.attention.sliding_window")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let eps = meta_f32_opts(meta, "gpt-oss.attention.layer_norm_rms_epsilon", 1e-5);
+        let rope_theta = meta_f32_opts(meta, "gpt-oss.rope.freq_base", 10000.0);
+        let rope_scaling_type = meta
+            .get("gpt-oss.rope.scaling.type")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_string();
+        let rope_scaling_factor = meta_f32_opts(meta, "gpt-oss.rope.scaling.factor", 1.0);
+        let rope_scaling_original_context = meta
+            .get("gpt-oss.rope.scaling.original_context_length")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(context);
+        let (inv_freq, rope_attn_factor) = if rope_scaling_type.eq_ignore_ascii_case("yarn") {
+            yarn_inv_freq(
+                head_dim,
+                rope_theta,
+                rope_scaling_factor,
+                rope_scaling_original_context,
+            )
+        } else {
+            (
+                (0..head_dim / 2)
+                    .map(|i| 1.0 / rope_theta.powf((2 * i) as f32 / head_dim as f32))
+                    .collect(),
+                1.0,
+            )
+        };
+        Ok(Self {
+            hidden,
+            layers,
+            heads,
+            kv_heads,
+            head_dim,
+            intermediate,
+            experts,
+            top_k,
+            vocab,
+            eps,
+            rope_theta,
+            context,
+            sliding_window,
+            rope_scaling_type,
+            rope_scaling_factor,
+            rope_scaling_original_context,
+            rope_attn_factor,
+            inv_freq,
+        })
+    }
+
+    pub fn into_parts(self) -> (OlmoeConfig, GptOssParams) {
+        (
+            OlmoeConfig {
+                hidden: self.hidden,
+                layers: self.layers,
+                heads: self.heads,
+                kv_heads: self.kv_heads,
+                head_dim: self.head_dim,
+                intermediate: self.intermediate,
+                experts: self.experts,
+                top_k: self.top_k,
+                vocab: self.vocab,
+                eps: self.eps,
+                rope_theta: self.rope_theta,
+                context: self.context,
+                rope_scaling_type: self.rope_scaling_type,
+                rope_scaling_factor: self.rope_scaling_factor,
+                rope_scaling_original_context: self.rope_scaling_original_context,
+                inv_freq: self.inv_freq,
+            },
+            GptOssParams {
+                sliding_window: self.sliding_window,
+                limit: 7.0,
+                alpha: 1.702,
+                rope_attn_factor: self.rope_attn_factor,
+            },
+        )
+    }
+}
+
+/// Parámetros propios de gpt-oss que no encajan en `OlmoeConfig`.
+#[derive(Debug, Clone, Copy)]
+pub struct GptOssParams {
+    /// Ventana deslizante de atención (0 = desactivada). gpt-oss alterna
+    /// capas con ventana (pares) y atención completa (impares).
+    pub sliding_window: usize,
+    /// Tope de las activaciones del experto (7.0 en gpt-oss).
+    pub limit: f32,
+    /// Pendiente del sigmoide de la puerta (1.702 en gpt-oss).
+    pub alpha: f32,
+    /// Escala de magnitud de RoPE YaRN aplicada a cos/sin.
+    pub rope_attn_factor: f32,
+}
+
+/// Frecuencias inversas de RoPE con corrección YaRN (beta_fast=32,
+/// beta_slow=1, que son los valores de gpt-oss). Devuelve también el
+/// `attn_factor` que escala la magnitud de la rotación.
+fn yarn_inv_freq(
+    head_dim: usize,
+    theta: f32,
+    factor: f32,
+    original_context: usize,
+) -> (Vec<f32>, f32) {
+    let dim = head_dim as f64;
+    let base = theta as f64;
+    let factor = factor.max(1.0) as f64;
+    let orig = original_context.max(1) as f64;
+    let n = head_dim / 2;
+    let correction = |num_rot: f64| -> f64 {
+        (dim * (orig / (num_rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
+    };
+    let low = correction(32.0).floor().max(0.0);
+    let high = correction(1.0).ceil().min((n.saturating_sub(1)) as f64);
+    let mut inv = Vec::with_capacity(n);
+    for i in 0..n {
+        let pos_freq = 1.0 / base.powf((2 * i) as f64 / dim);
+        let ramp = if (high - low).abs() < 1e-9 {
+            if i as f64 > low {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            ((i as f64 - low) / (high - low)).clamp(0.0, 1.0)
+        };
+        // ramp=0 conserva la frecuencia original; ramp=1 interpola 1/factor.
+        let extrapolation = 1.0 - ramp;
+        inv.push((pos_freq / factor * (1.0 - extrapolation) + pos_freq * extrapolation) as f32);
+    }
+    let attn_factor = (0.1 * factor.ln() + 1.0) as f32;
+    (inv, attn_factor)
+}
+
+#[derive(Debug, Clone)]
+pub struct GptOssConfig {
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub intermediate: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub context: usize,
+    pub sliding_window: usize,
+    pub rope_scaling_type: String,
+    pub rope_scaling_factor: f32,
+    pub rope_scaling_original_context: usize,
+    pub rope_attn_factor: f32,
+    pub inv_freq: Vec<f32>,
+}
+
+fn meta_f32_opts(meta: &serde_json::Map<String, Value>, key: &str, default: f32) -> f32 {
+    meta.get(key)
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(default)
+}
+
+fn meta_string(meta: &serde_json::Map<String, Value>, key: &str) -> Result<String> {
+    meta.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(format!("falta el metadato {key} en la cabecera")))
+        .map(|s| s.to_string())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,10 +417,19 @@ pub struct PartData {
     pub payload_len: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelType {
+    Olmoe,
+    GptOss,
+}
+
 pub struct OlmoeModel {
     pub ukj: UkjFile,
     parts: Vec<PartData>,
     cfg: OlmoeConfig,
+    model_type: ModelType,
+    /// Parámetros extra cuando la arquitectura es gpt-oss.
+    gptoss: Option<GptOssParams>,
     tensors: HashMap<String, TensorInfo>,
     routes: Vec<crate::format::Route>,
     /// Tensores lógicos reensamblados desde cortes de `continue parameter`.
@@ -493,7 +725,26 @@ impl OlmoeModel {
             }
         }
 
-        let cfg = OlmoeConfig::from_header(&primary.header)?;
+        let arch = primary
+            .header
+            .model
+            .metadata
+            .as_object()
+            .map(|m| m.get("general.architecture").and_then(Value::as_str).unwrap_or(""))
+            .unwrap_or("");
+
+        let (cfg, model_type, gptoss) = if arch == "olmoe" || arch == "OLMoE" {
+            (OlmoeConfig::from_header(&primary.header)?, ModelType::Olmoe, None)
+        } else if arch == "gpt-oss" || arch == "gpt_oss" {
+            let (cfg, params) = GptOssConfig::from_header(&primary.header)?.into_parts();
+            (cfg, ModelType::GptOss, Some(params))
+        } else {
+            return Err(Error::new(format!(
+                "arquitectura '{arch}' no soportada. Use olmoe o gpt-oss"
+            )));
+
+        };
+
         let tokenizer = Tokenizer::from_header(&primary.header)?;
 
         let mut parts = Vec::with_capacity(part_paths.len());
@@ -512,6 +763,8 @@ impl OlmoeModel {
             ukj: primary,
             parts,
             cfg,
+            model_type,
+            gptoss,
             tensors,
             routes,
             logical,
@@ -529,6 +782,10 @@ impl OlmoeModel {
 
     pub fn config(&self) -> &OlmoeConfig {
         &self.cfg
+    }
+
+    pub fn model_type(&self) -> ModelType {
+        self.model_type
     }
 
     pub fn parts(&self) -> &[PartData] {
@@ -918,6 +1175,12 @@ impl OlmoeModel {
         let mut h = self.embedding(token)?;
         for layer in 0..self.cfg.layers {
             h = self.layer_forward(layer, &h, pos, cache)?;
+            // Streaming por bloques: en gpt-oss cada capa se procesa y sus
+            // expertos se sueltan antes de pasar a la siguiente, de modo que
+            // el RSS no acumula los 24 bloques del modelo.
+            if self.gptoss.is_some() {
+                self.madvise_layer_experts(layer, MADV_DONTNEED);
+            }
         }
         let hn = self.rmsnorm(&h, "output_norm.weight")?;
         let mut logits = vec![0.0f32; self.cfg.vocab];
@@ -933,6 +1196,9 @@ impl OlmoeModel {
         pos: usize,
         cache: &mut KvCache,
     ) -> Result<Vec<f32>> {
+        if let Some(gp) = self.gptoss {
+            return self.layer_forward_gptoss(layer, h, pos, cache, &gp);
+        }
         let p = |s: &str| format!("blk.{layer}.{s}");
         let hidden = self.cfg.hidden;
         let hd = self.cfg.head_dim;
@@ -980,6 +1246,190 @@ impl OlmoeModel {
         let mut out = vec![0.0f32; hidden];
         for i in 0..hidden {
             out[i] = h1[i] + moe[i];
+        }
+        Ok(out)
+    }
+
+    /// Bloque de gpt-oss: q/k/v con sesgo, sin q_norm/k_norm, RoPE YaRN,
+    /// atención con sumideros y ventana deslizante, y MoE con activación
+    /// recortada.
+    fn layer_forward_gptoss(
+        &self,
+        layer: usize,
+        h: &[f32],
+        pos: usize,
+        cache: &mut KvCache,
+        gp: &GptOssParams,
+    ) -> Result<Vec<f32>> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let hidden = self.cfg.hidden;
+        let hd = self.cfg.head_dim;
+        let heads = self.cfg.heads;
+        let kv_heads = self.cfg.kv_heads;
+        let q_dim = heads * hd;
+        let kv_dim = kv_heads * hd;
+
+        let hn = self.rmsnorm(h, &p("attn_norm.weight"))?;
+
+        let mut q = vec![0.0f32; q_dim];
+        let mut k = vec![0.0f32; kv_dim];
+        let mut v = vec![0.0f32; kv_dim];
+        self.matvec_bias(&p("attn_q.weight"), Some(&p("attn_q.bias")), &hn, &mut q)?;
+        self.matvec_bias(&p("attn_k.weight"), Some(&p("attn_k.bias")), &hn, &mut k)?;
+        self.matvec_bias(&p("attn_v.weight"), Some(&p("attn_v.bias")), &hn, &mut v)?;
+
+        apply_rope_factor(&mut q, pos, heads, &self.cfg, gp.rope_attn_factor);
+        apply_rope_factor(&mut k, pos, kv_heads, &self.cfg, gp.rope_attn_factor);
+        cache.append(layer, &k, &v, pos);
+
+        let sinks = self.norm_weight(&p("attn_sinks.weight"))?;
+        if sinks.len() != heads {
+            return Err(Error::new(format!(
+                "capa {layer}: attn_sinks tiene {} valores; se esperaban {heads}",
+                sinks.len()
+            )));
+        }
+        // gpt-oss alterna atención local (capas pares) y global (impares).
+        let window = if layer % 2 == 0 && gp.sliding_window > 0 {
+            Some(gp.sliding_window)
+        } else {
+            None
+        };
+        let attn = attention_heads_sinks(
+            &q, cache, layer, pos, heads, kv_heads, hd, &sinks, window,
+        );
+
+        let mut ao = vec![0.0f32; hidden];
+        self.matvec_bias(
+            &p("attn_output.weight"),
+            Some(&p("attn_output.bias")),
+            &attn,
+            &mut ao,
+        )?;
+        let mut h1 = vec![0.0f32; hidden];
+        for i in 0..hidden {
+            h1[i] = h[i] + ao[i];
+        }
+
+        let hn2 = self.rmsnorm(&h1, &p("post_attention_norm.weight"))?;
+        let moe = self.moe_forward_gptoss(layer, &hn2, gp)?;
+        let mut out = vec![0.0f32; hidden];
+        for i in 0..hidden {
+            out[i] = h1[i] + moe[i];
+        }
+        Ok(out)
+    }
+
+    /// Matvec más sesgo opcional (gpt-oss usa sesgos en q/k/v/output y router).
+    fn matvec_bias(
+        &self,
+        name: &str,
+        bias: Option<&str>,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        self.matvec(name, x, out)?;
+        if let Some(bias) = bias {
+            let b = self.norm_weight(bias)?;
+            if b.len() != out.len() {
+                return Err(Error::new(format!(
+                    "'{bias}': {} valores de sesgo para {} salidas",
+                    b.len(),
+                    out.len()
+                )));
+            }
+            for (o, &bv) in out.iter_mut().zip(&b) {
+                *o += bv;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fila de sesgo de un experto en tensores de forma (cols, n_expert).
+    fn expert_bias(&self, name: &str, expert: usize) -> Result<Vec<f32>> {
+        let t = self.tensor_info(name)?;
+        if expert >= t.rows {
+            return Err(Error::new(format!(
+                "tensor '{name}': experto {expert} fuera de rango ({})",
+                t.rows
+            )));
+        }
+        let rb = t.row_bytes()?;
+        let part = &self.parts[t.part];
+        let off = part.payload_offset + t.offset as usize + expert * rb;
+        let mut out = vec![0.0f32; t.cols];
+        dequant_row(t.qt, &part.mmap[off..off + rb], t.cols, &mut out)?;
+        Ok(out)
+    }
+
+    /// MoE de gpt-oss: router con sesgo, top-k renormalizado y activación
+    /// recortada `(up + 1) * gate * sigmoid(alpha * gate)`.
+    fn moe_forward_gptoss(
+        &self,
+        layer: usize,
+        x: &[f32],
+        gp: &GptOssParams,
+    ) -> Result<Vec<f32>> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let hidden = self.cfg.hidden;
+        let inter = self.cfg.intermediate;
+
+        let mut probs = vec![0.0f32; self.cfg.experts];
+        self.matvec_bias(
+            &p("ffn_gate_inp.weight"),
+            Some(&p("ffn_gate_inp.bias")),
+            x,
+            &mut probs,
+        )?;
+        softmax_inplace(&mut probs);
+
+        let mut order: Vec<usize> = (0..self.cfg.experts).collect();
+        order.sort_by(|&a, &b| {
+            probs[b]
+                .partial_cmp(&probs[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        let k = self.cfg.top_k.min(order.len());
+
+        if let Some(usage) = self.usage.borrow_mut().as_mut() {
+            for &e in &order[..k] {
+                usage[layer][e] += 1;
+            }
+        }
+        self.apply_tics(layer, k);
+
+        let mut weights: Vec<f32> = order[..k].iter().map(|&e| probs[e]).collect();
+        let sum: f32 = weights.iter().sum();
+        if sum > 0.0 {
+            for w in weights.iter_mut() {
+                *w /= sum;
+            }
+        }
+
+        let mut out = vec![0.0f32; hidden];
+        for (slot, &expert) in order[..k].iter().enumerate() {
+            let w = weights[slot];
+            let mut gate =
+                self.expert_matvec(&p("ffn_gate_exps.weight"), expert, inter, hidden, x)?;
+            let mut up = self.expert_matvec(&p("ffn_up_exps.weight"), expert, inter, hidden, x)?;
+            let gb = self.expert_bias(&p("ffn_gate_exps.bias"), expert)?;
+            let ub = self.expert_bias(&p("ffn_up_exps.bias"), expert)?;
+            for i in 0..inter {
+                gate[i] = (gate[i] + gb[i]).min(gp.limit);
+                up[i] = (up[i] + ub[i]).clamp(-gp.limit, gp.limit);
+            }
+            let act: Vec<f32> = gate
+                .iter()
+                .zip(&up)
+                .map(|(&g, &u)| (u + 1.0) * g * (1.0 / (1.0 + (-gp.alpha * g).exp())))
+                .collect();
+            let down =
+                self.expert_matvec(&p("ffn_down_exps.weight"), expert, hidden, inter, &act)?;
+            let db = self.expert_bias(&p("ffn_down_exps.bias"), expert)?;
+            for i in 0..hidden {
+                out[i] += w * (down[i] + db[i]);
+            }
         }
         Ok(out)
     }
@@ -1192,8 +1642,8 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-/// Atención multi-cabeza con GQA: cada cabeza Q usa la cabeza KV
-/// `head % kv_heads`, de modo que varias cabezas Q comparten una KV.
+/// Atención multi-cabeza con GQA: cada grupo de `heads / kv_heads` cabezas Q
+/// consecutivas comparte una cabeza KV (convención de HF y llama.cpp).
 fn attention_heads(
     q: &[f32],
     cache: &KvCache,
@@ -1206,7 +1656,7 @@ fn attention_heads(
     let mut attn = vec![0.0f32; heads * hd];
     let scale = 1.0 / (hd as f32).sqrt();
     for head in 0..heads {
-        let kv_head = head % kv_heads;
+        let kv_head = head / (heads / kv_heads);
         let qh = &q[head * hd..(head + 1) * hd];
         let mut scores = vec![0.0f32; pos + 1];
         for (t, score) in scores.iter_mut().enumerate() {
@@ -1226,18 +1676,77 @@ fn attention_heads(
 }
 
 fn apply_rope(x: &mut [f32], pos: usize, heads: usize, cfg: &OlmoeConfig) {
+    apply_rope_factor(x, pos, heads, cfg, 1.0);
+}
+
+/// RoPE con factor de magnitud (YaRN multiplica cos/sin por `attn_factor`).
+fn apply_rope_factor(x: &mut [f32], pos: usize, heads: usize, cfg: &OlmoeConfig, factor: f32) {
     let hd = cfg.head_dim;
     for head in 0..heads {
         let base = head * hd;
         for i in 0..hd / 2 {
             let angle = pos as f32 * cfg.inv_freq[i];
             let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = (sin * factor, cos * factor);
             let a = x[base + i];
             let b = x[base + i + hd / 2];
             x[base + i] = a * cos - b * sin;
             x[base + i + hd / 2] = b * cos + a * sin;
         }
     }
+}
+
+/// Atención de gpt-oss: como `attention_heads`, pero con un logit de
+/// sumidero por cabeza en el denominador del softmax y ventana opcional.
+fn attention_heads_sinks(
+    q: &[f32],
+    cache: &KvCache,
+    layer: usize,
+    pos: usize,
+    heads: usize,
+    kv_heads: usize,
+    hd: usize,
+    sinks: &[f32],
+    window: Option<usize>,
+) -> Vec<f32> {
+    let mut attn = vec![0.0f32; heads * hd];
+    let scale = 1.0 / (hd as f32).sqrt();
+    let start = match window {
+        Some(w) if w > 0 && pos + 1 > w => pos + 1 - w,
+        _ => 0,
+    };
+    for head in 0..heads {
+        let kv_head = head / (heads / kv_heads);
+        let qh = &q[head * hd..(head + 1) * hd];
+        let sink = sinks[head];
+        let mut scores = Vec::with_capacity(pos + 1 - start);
+        let mut max = sink;
+        for t in start..=pos {
+            let kh = cache.k_at(layer, kv_head, t);
+            let s = dot(qh, kh) * scale;
+            if s > max {
+                max = s;
+            }
+            scores.push(s);
+        }
+        // El sumidero participa en el denominador pero no aporta valores.
+        let mut sum = (sink - max).exp();
+        for s in scores.iter_mut() {
+            *s = (*s - max).exp();
+            sum += *s;
+        }
+        let out = &mut attn[head * hd..(head + 1) * hd];
+        if sum > 0.0 {
+            for (t, &e) in scores.iter().enumerate() {
+                let w = e / sum;
+                let vh = cache.v_at(layer, kv_head, start + t);
+                for d in 0..hd {
+                    out[d] += w * vh[d];
+                }
+            }
+        }
+    }
+    attn
 }
 
 /// Memoria residente actual del proceso (VmRSS).
@@ -1314,6 +1823,9 @@ mod tests {
             eps: 1e-5,
             rope_theta: 10000.0,
             context: 16,
+            rope_scaling_type: "none".to_string(),
+            rope_scaling_factor: 1.0,
+            rope_scaling_original_context: 16,
             inv_freq: (0..4)
                 .map(|i| 1.0 / 10000f32.powf((2 * i) as f32 / 8.0))
                 .collect(),
@@ -1339,7 +1851,7 @@ mod tests {
         let q = vec![0.0f32; heads * hd];
         let out = attention_heads(&q, &cache, 0, 0, heads, kv_heads, hd);
         for head in 0..heads {
-            let expected = if head % kv_heads == 0 { 1.0 } else { 2.0 };
+            let expected = if head / (heads / kv_heads) == 0 { 1.0 } else { 2.0 };
             for d in 0..hd {
                 assert!(
                     (out[head * hd + d] - expected).abs() < 1e-6,

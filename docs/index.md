@@ -66,3 +66,8 @@ subparameters, routes/worlds, operators and `p_p` quantization.
 
 1. Review of the v1 spec.
 2. Publish the MkDocs site.
+3. Phase 3 — “gpt-oss usable”: see the [Roadmap](roadmap.md). The measured
+   baseline is llama.cpp at **11.1–11.4 tok/s** with **11.8 GB** RSS versus
+   Cabrita at **0.9 tok/s** with **1.24 GB** RSS on the same GGUF. The next
+   work is numerical parity, quantized SIMD kernels, batched prefill, a
+   multi-world converter and an Ollama-style product.

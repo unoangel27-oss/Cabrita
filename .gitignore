@@ -8,6 +8,9 @@ site/
 dist/
 investigacion/
 docs/investigacion/
+# local reference binaries (llama.cpp baseline, not distributed)
+tools/
+
 # big model files (the tiny test fixture stays tracked)
 *.gguf
 !rust/tests/fixtures/tiny.gguf

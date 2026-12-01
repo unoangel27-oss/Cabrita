@@ -788,6 +788,15 @@ impl OlmoeModel {
         self.model_type
     }
 
+    /// Nombre de arquitectura usado para elegir taxonomía y ficheros por
+    /// modelo (`worlds/olmoe.json`, `worlds/gpt-oss.json`).
+    pub fn architecture(&self) -> &'static str {
+        match self.model_type {
+            ModelType::Olmoe => "olmoe",
+            ModelType::GptOss => "gpt-oss",
+        }
+    }
+
     pub fn parts(&self) -> &[PartData] {
         &self.parts
     }

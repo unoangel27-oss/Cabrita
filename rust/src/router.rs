@@ -42,6 +42,10 @@ pub struct WorldTaxonomy {
     pub version: u32,
     #[serde(default = "default_dim")]
     pub feature_dim: usize,
+    /// Arquitectura del modelo para la que se entrenó la taxonomía
+    /// (`olmoe`, `gpt-oss`). Si falta, se acepta por compatibilidad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     pub worlds: Vec<WorldSpec>,
 }
 
@@ -54,6 +58,22 @@ fn default_dim() -> usize {
 }
 
 impl WorldTaxonomy {
+    /// Nombre de arquitectura normalizado (`gpt_oss` y `gpt-oss` son iguales).
+    pub fn normalized_architecture(arch: &str) -> String {
+        arch.trim().to_ascii_lowercase().replace('_', "-")
+    }
+
+    /// `true` si la taxonomía pertenece a la arquitectura indicada. Sin
+    /// campo `architecture` se acepta (taxonomías anteriores a este campo).
+    pub fn belongs_to(&self, arch: &str) -> bool {
+        match &self.architecture {
+            None => true,
+            Some(declared) => {
+                Self::normalized_architecture(declared) == Self::normalized_architecture(arch)
+            }
+        }
+    }
+
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let data = std::fs::read(path)
             .map_err(|e| Error::new(format!("no se puede leer {}: {e}", path.display())))?;
@@ -482,6 +502,7 @@ pub fn evaluate_holdout(
     let mut train = WorldTaxonomy {
         version: taxonomy.version,
         feature_dim: taxonomy.feature_dim,
+        architecture: taxonomy.architecture.clone(),
         worlds: Vec::new(),
     };
     let mut test: Vec<(String, String)> = Vec::new();
@@ -540,6 +561,7 @@ mod tests {
         WorldTaxonomy {
             version: 1,
             feature_dim: 256,
+            architecture: Some("olmoe".into()),
             worlds: vec![
                 WorldSpec {
                     id: "codigo".into(),

@@ -1,6 +1,7 @@
 {
   "version": 1,
   "feature_dim": 1024,
+  "architecture": "olmoe",
   "worlds": [
     {
       "id": "codigo",

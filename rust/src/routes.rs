@@ -475,6 +475,7 @@ mod tests {
         let taxonomy = WorldTaxonomy {
             version: 1,
             feature_dim: 64,
+            architecture: Some("olmoe".into()),
             worlds: vec![
                 WorldSpec {
                     id: "codigo".into(),
@@ -568,6 +569,7 @@ mod tests {
         let taxonomy = WorldTaxonomy {
             version: 1,
             feature_dim: 64,
+            architecture: Some("olmoe".into()),
             worlds: vec![WorldSpec {
                 id: "codigo".into(),
                 label: Some("Código".into()),

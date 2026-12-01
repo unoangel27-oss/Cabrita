@@ -135,7 +135,8 @@ struct ChatArgs {
     #[arg(long)]
     no_metrics: bool,
     /// Taxonomía de mundos para restringir los expertos del MoE. Si se omite,
-    /// se busca worlds/olmoe.json en el directorio actual o sus padres.
+    /// se busca worlds/<arquitectura>.json (p. ej. worlds/olmoe.json) en el
+    /// directorio actual o sus padres.
     #[arg(long)]
     worlds: Option<PathBuf>,
     /// Mundo(s) cuyos expertos se permiten (repetible)
@@ -868,19 +869,36 @@ impl LiveMeter {
     }
 }
 
-fn find_taxonomy_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
+/// Ruta de la taxonomía de mundos para una arquitectura.
+///
+/// Sin `--worlds`, busca `worlds/<arquitectura>.json` en el directorio actual
+/// y hasta dos padres, de modo que una taxonomía OLMoE nunca se aplique a
+/// gpt-oss.
+fn find_taxonomy_path(explicit: Option<&Path>, arch: &str) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    [
-        "worlds/olmoe.json",
-        "../worlds/olmoe.json",
-        "../../worlds/olmoe.json",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
-    .ok_or_else(|| "no se encontró worlds/olmoe.json; pasa --worlds o usa --world".to_string())
+    let cwd = std::env::current_dir().map_err(|e| format!("no se puede leer el directorio actual: {e}"))?;
+    find_taxonomy_in(&cwd, arch).ok_or_else(|| {
+        format!(
+            "no se encontró worlds/{arch}.json; pasa --worlds o usa --world"
+        )
+    })
+}
+
+/// Busca `worlds/<arch>.json` subiendo desde `base` hasta dos niveles.
+fn find_taxonomy_in(base: &Path, arch: &str) -> Option<PathBuf> {
+    let rel = PathBuf::from(format!("worlds/{arch}.json"));
+    let mut dir = Some(base.to_path_buf());
+    for _ in 0..3 {
+        let d = dir?;
+        let candidate = d.join(&rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+    None
 }
 
 /// Router por defecto de `chat`: elige el mundo a partir del texto del usuario.
@@ -891,9 +909,51 @@ struct ChatRouter {
 }
 
 impl ChatRouter {
-    fn load(explicit: Option<&Path>, layers: usize, experts: usize) -> Result<Self, String> {
-        let path = find_taxonomy_path(explicit)?;
+    /// Carga el router por defecto. Devuelve `Ok(None)` cuando la arquitectura
+    /// no tiene taxonomía propia y el usuario no pidió una: el modelo se usa
+    /// completo, sin aviso ni máscara de expertos.
+    fn load(
+        explicit: Option<&Path>,
+        arch: &str,
+        layers: usize,
+        experts: usize,
+    ) -> Result<Option<Self>, String> {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("no se puede leer el directorio actual: {e}"))?;
+        Self::load_in(&cwd, explicit, arch, layers, experts)
+    }
+
+    fn load_in(
+        base: &Path,
+        explicit: Option<&Path>,
+        arch: &str,
+        layers: usize,
+        experts: usize,
+    ) -> Result<Option<Self>, String> {
+        let path = match explicit {
+            Some(p) => p.to_path_buf(),
+            None => match find_taxonomy_in(base, arch) {
+                Some(p) => p,
+                None => {
+                    // OLMoE conserva el aviso histórico; el resto de
+                    // arquitecturas arranca en silencio con el modelo completo.
+                    if WorldTaxonomy::normalized_architecture(arch) == "olmoe" {
+                        return Err(format!(
+                            "no se encontró worlds/{arch}.json; pasa --worlds o usa --world"
+                        ));
+                    }
+                    return Ok(None);
+                }
+            },
+        };
         let taxonomy = WorldTaxonomy::load(&path).map_err(|e| e.to_string())?;
+        if !taxonomy.belongs_to(arch) {
+            return Err(format!(
+                "la taxonomía {} declara la arquitectura '{}' y el modelo es '{arch}'",
+                path.display(),
+                taxonomy.architecture.as_deref().unwrap_or("?")
+            ));
+        }
         for spec in &taxonomy.worlds {
             if !spec.experts_by_layer.is_empty() && spec.experts_by_layer.len() != layers {
                 return Err(format!(
@@ -917,11 +977,11 @@ impl ChatRouter {
             }
         }
         let router = TinyRouter::train(&taxonomy).map_err(|e| e.to_string())?;
-        Ok(Self {
+        Ok(Some(Self {
             taxonomy,
             router,
             policy: ActivationPolicy::default(),
-        })
+        }))
     }
 
     /// Aplica la máscara del mundo elegido. Devuelve la activación y el máximo
@@ -1038,6 +1098,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
             }
         }
     }
+    let arch = session.model.architecture();
     if args.mask_all {
         let layers = session.model.config().layers;
         if let Err(e) = session.model.set_expert_mask(Some(vec![u64::MAX; layers])) {
@@ -1046,8 +1107,18 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
         }
         eprintln!("máscara: 64 expertos por capa");
     } else if !args.world.is_empty() {
-        let taxonomy = match find_taxonomy_path(args.worlds.as_deref())
+        let taxonomy = match find_taxonomy_path(args.worlds.as_deref(), arch)
             .and_then(|path| WorldTaxonomy::load(&path).map_err(|e| e.to_string()))
+            .and_then(|t| {
+                if t.belongs_to(arch) {
+                    Ok(t)
+                } else {
+                    Err(format!(
+                        "la taxonomía declara la arquitectura '{}' y el modelo es '{arch}'",
+                        t.architecture.as_deref().unwrap_or("?")
+                    ))
+                }
+            })
         {
             Ok(t) => t,
             Err(e) => {
@@ -1088,10 +1159,12 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
     } else {
         match ChatRouter::load(
             args.worlds.as_deref(),
+            arch,
             session.model.config().layers,
             session.model.config().experts,
         ) {
-            Ok(r) => Some(r),
+            Ok(Some(r)) => Some(r),
+            Ok(None) => None,
             Err(e) if args.worlds.is_some() => {
                 eprintln!("error: {e}");
                 return ExitCode::from(2);
@@ -2137,5 +2210,81 @@ fn main() -> ExitCode {
         Command::Serve(args) => cmd_serve(args),
         Command::Tics(args) => cmd_tics(args),
         Command::Vulkan(args) => cmd_vulkan(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Taxonomía mínima válida; `layers` controla cuántas capas declara cada
+    /// mundo en `experts_by_layer`.
+    fn taxonomy_json(arch: &str, layers: usize) -> String {
+        let by_layer: Vec<String> = (0..layers).map(|_| "[1, 2]".to_string()).collect();
+        format!(
+            r#"{{"version":1,"feature_dim":64,"architecture":"{arch}","worlds":[
+                {{"id":"codigo","examples":["escribe una función en python","tengo un bug en rust"],
+                  "experts_by_layer":[{}]}},
+                {{"id":"cocina","examples":["receta de tortilla","cómo hago pan"],
+                  "experts_by_layer":[{}]}}
+            ]}}"#,
+            by_layer.join(","),
+            by_layer.join(",")
+        )
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cabrita-tax-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("worlds")).unwrap();
+        dir
+    }
+
+    /// gpt-oss con `worlds/olmoe.json` presente no debe cargar esa taxonomía
+    /// ni abortar ni avisar: arranca con el modelo completo.
+    #[test]
+    fn gpt_oss_ignora_taxonomia_olmoe_por_defecto() {
+        let dir = temp_dir("gpt-oss-default");
+        std::fs::write(dir.join("worlds/olmoe.json"), taxonomy_json("olmoe", 16)).unwrap();
+
+        assert!(find_taxonomy_in(&dir, "gpt-oss").is_none());
+        let router = ChatRouter::load_in(&dir, None, "gpt-oss", 24, 32).unwrap();
+        assert!(router.is_none(), "gpt-oss no debe usar la taxonomía OLMoE");
+
+        // OLMoE sí encuentra la suya.
+        assert!(find_taxonomy_in(&dir, "olmoe").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// La validación de capas sigue viva cuando la taxonomía se pasa a mano.
+    #[test]
+    fn taxonomia_explicita_incompatible_falla() {
+        let dir = temp_dir("explicita");
+        let olmoe = dir.join("worlds/olmoe.json");
+        std::fs::write(&olmoe, taxonomy_json("olmoe", 16)).unwrap();
+
+        let err = match ChatRouter::load_in(&dir, Some(&olmoe), "gpt-oss", 24, 32) {
+            Err(e) => e,
+            Ok(_) => panic!("una taxonomía OLMoE no debe aceptarse para gpt-oss"),
+        };
+        assert!(
+            err.contains("arquitectura") || err.contains("capas"),
+            "mensaje inesperado: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Si existe worlds/<arch>.json, gpt-oss usa su propia taxonomía.
+    #[test]
+    fn gpt_oss_usa_su_taxonomia_cuando_existe() {
+        let dir = temp_dir("gpt-oss-propia");
+        std::fs::write(dir.join("worlds/gpt-oss.json"), taxonomy_json("gpt-oss", 24)).unwrap();
+        let router = ChatRouter::load_in(&dir, None, "gpt-oss", 24, 32)
+            .expect("la taxonomía propia es válida");
+        assert!(router.is_some(), "debe cargar worlds/gpt-oss.json");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

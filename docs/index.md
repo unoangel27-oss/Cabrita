@@ -55,8 +55,14 @@ subparameters, routes/worlds, operators and `p_p` quantization.
 
     The `89%` published in the videos is the **router's confidence for the prompt `rust error`** (world `codigo`), not a quality metric. It is reproducible with `cabrita route --text "rust error"` → `codigo 89.0%`. The model-level figure is the held-out accuracy of 95.8%.
 
+!!! info "gpt-oss-20b (2026-11-30)"
+
+    - [x] `gpt-oss` architecture detected from the header: 24 blocks, GQA 64/8, attention sinks, alternating sliding window 128, top-4 MoE with biased router and clipped activation, YaRN RoPE (32/4096), harmony chat with `final`-channel filtering.
+    - [x] `p1_p`, `p8_p` and `p12_p` converted and exercised with real chat; `p_p` does not requantize, so the payload is identical across densities. Measured on CPU: 1.02–1.10 tok/s decode for `p1_p`, 0.78–0.91 for `p8_p` and 0.88 for `p12_p` (spread is load/noise, the arithmetic is identical), ~1.24 GB peak RSS and 70–88 s prefill for a 71-token prompt. A 256-token Spanish prompt on `p8_p` returned a complete four-line poem and stopped at eos.
+    - [x] Streaming per block: each layer's experts are released with `MADV_DONTNEED`, keeping peak RSS around 1.2 GB for an 11 GB model.
+    - [x] World taxonomy bound to the model architecture (`worlds/<arch>.json`); gpt-oss never inherits `worlds/olmoe.json`.
+
 ## Next steps
 
 1. Review of the v1 spec.
-2. Upload of the single `cabrita` repo (after review).
-3. Publish the MkDocs site.
+2. Publish the MkDocs site.

@@ -47,6 +47,36 @@ cd rust && cargo build --release
 `--no-verify-payload` to skip verification; the runtime prints an explicit
 "payload no verificado" warning in that case.
 
+### gpt-oss-20b
+
+The runtime detects `general.architecture = gpt-oss` and switches to the
+architecture-specific path: q/k/v and output biases, attention sinks,
+alternating sliding-window (128) and full attention, `post_attention_norm`,
+top-4 MoE with a biased router and clipped activation
+`(up + 1) · gate · sigmoid(1.702 · gate)`, and YaRN RoPE (factor 32, original
+context 4096). Chat uses the harmony format and returns only the `final`
+channel.
+
+```bash
+./bin/ukj-convert convert model/gpt-oss-20b-Q4_K_S.gguf -p p8_p \
+  -o out/gpt-oss-20b-p8_p.ukj
+./target/release/cabrita verify out/gpt-oss-20b-p8_p.ukj
+./target/release/cabrita chat out/gpt-oss-20b-p8_p.ukj \
+  --prompt "Name the largest planet in the Solar System. One word." \
+  --max-tokens 32 --ctx 512 --no-memory --no-stream
+```
+
+Measured on this machine (CPU, `p1_p` baseline): **1.02–1.10 tok/s** decode and
+**1.24 GB** peak RSS for an 11 GB model, because each block's experts are
+released with `MADV_DONTNEED` after use. Prefill is sequential (no batching):
+**~70 s** for a 71-token harmony prompt.
+
+Limits: the model declares a 131072-token context but only 512 tokens were
+exercised; Vulkan rejects the GGUF types gpt-oss uses (Q5_0, Q5_1, Q8_0, Q4_K,
+MXFP4) and falls back to the CPU path. World taxonomies are per architecture
+(`worlds/olmoe.json`, `worlds/gpt-oss.json`); without its own taxonomy,
+gpt-oss runs with the full model instead of borrowing the OLMoE one.
+
 ### Router
 
 ```bash
@@ -194,8 +224,8 @@ cd converter && PYTHONPATH=. python3 -m unittest discover -s tests -t .
 cd ../rust && cargo test
 ```
 
-Current result: **22 Python tests** and **47 Rust tests** (29 unit + 18
-integration) green. The Rust engine matches an independent NumPy OLMoE
+Current result: **29 Python tests** and **64 Rust tests** (39 library + 3 CLI +
+22 integration) green. The Rust engine matches an independent NumPy OLMoE
 reference: `max_abs_diff=2.7e-5` on the logits. The Vulkan self-test compares
 F32/F16/Q2_K/Q3_K/Q6_K against CPU with a maximum relative difference of
 `5.352e-6`.
@@ -206,6 +236,11 @@ F32/F16/Q2_K/Q3_K/Q6_K against CPU with a maximum relative difference of
   experimental variants. All eight official densities were converted from the
   real GGUF and verified: they share the payload byte for byte
   (`25e12a6e…e0acee02`) and differ only in the subparameter index.
+- gpt-oss-20b artifacts live in `out/`: `out/gpt-oss-20b-p8_p.ukj` (3672
+  subparameters) and `out/gpt-oss-20b-p12_p.ukj` (5508). Both verify and answer
+  a real chat, and their payload is byte-identical
+  (`94897a76…f103d9ffc5`, 11,605,483,776 bytes): only the subparameter index
+  and the header size change (11,615,242,616 vs 11,615,383,698 bytes).
 - Quality baseline on OLMoE q2_K: perplexity **20.870** on
   `benchmarks/corpus.txt` and **80%** on `benchmarks/qa.jsonl`, identical for
   `p1_p`…`p12_p` because `p_p` does not touch the weights. **Resolution of
@@ -246,4 +281,7 @@ F32/F16/Q2_K/Q3_K/Q6_K against CPU with a maximum relative difference of
 - **`dist/cabrita.exe` was never executed.** The machine has neither Windows nor
   Wine, so the `.exe` is validated only as a binary: PE32+ header, architecture
   and imported DLLs. Nobody has run it or its GUI/API on Windows.
-- Phase 2 pending: `.mem` persistent memory.
+- Persistent memory (`.mem`, ISS-17) is implemented, not pending: `chat --memory
+  <file>` saves and replays conversation state, `cabrita memory show|clear|path`
+  inspects or removes it, and `serve` persists it per session unless
+  `--no-memory` is passed.

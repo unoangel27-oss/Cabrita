@@ -244,6 +244,12 @@ A truncated file, with wrong magic, with altered header or payload is rejected w
 
 Small updates are written through a checkpoint: the previous file is copied to `<file>/checkpoints`, the new content goes to a temporary file, and the checkpoint is restored if validation fails. This applies to `.subs` repair, world restore and router retraining.
 
+Density only redistributes the subparameter index; the payload is not
+requantized. The gpt-oss-20b artifacts `out/gpt-oss-20b-p8_p.ukj` (3672
+subparameters) and `out/gpt-oss-20b-p12_p.ukj` (5508) share the same payload
+(`94897a76…f103d9ffc5`, 11,605,483,776 bytes) and differ only in the header
+size (11,615,242,616 vs 11,615,383,698 bytes).
+
 ## 6. CLI
 
 ### Python (`ukj-convert`)
@@ -251,6 +257,10 @@ Small updates are written through a checkpoint: the previous file is copied to `
 ```bash
 # convert and materialize .subs
 ./bin/ukj-convert convert model/olmoe-q2_k.gguf -p p3_p -o out/olmoe-q2_k-p3_p.ukj
+
+# gpt-oss-20b: same command, architecture detected from the GGUF
+./bin/ukj-convert convert model/gpt-oss-20b-Q4_K_S.gguf -p p8_p -o out/gpt-oss-20b-p8_p.ukj
+./bin/ukj-convert convert model/gpt-oss-20b-Q4_K_S.gguf -p p12_p -o out/gpt-oss-20b-p12_p.ukj
 
 # inspect routes, tensors and checksums
 ./bin/ukj-convert inspect out/olmoe-q2_k-p3_p.ukj --tensors

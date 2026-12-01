@@ -891,9 +891,31 @@ struct ChatRouter {
 }
 
 impl ChatRouter {
-    fn load(explicit: Option<&Path>) -> Result<Self, String> {
+    fn load(explicit: Option<&Path>, layers: usize, experts: usize) -> Result<Self, String> {
         let path = find_taxonomy_path(explicit)?;
         let taxonomy = WorldTaxonomy::load(&path).map_err(|e| e.to_string())?;
+        for spec in &taxonomy.worlds {
+            if !spec.experts_by_layer.is_empty() && spec.experts_by_layer.len() != layers {
+                return Err(format!(
+                    "taxonomía {} incompatible con el modelo: el mundo '{}' declara {} capas y el modelo tiene {layers}",
+                    path.display(),
+                    spec.id,
+                    spec.experts_by_layer.len()
+                ));
+            }
+            let bad_expert = spec
+                .experts
+                .iter()
+                .chain(spec.experts_by_layer.iter().flatten())
+                .find(|&&e| e as usize >= experts);
+            if let Some(&e) = bad_expert {
+                return Err(format!(
+                    "taxonomía {} incompatible con el modelo: el mundo '{}' referencia el experto {e} y el modelo tiene {experts}",
+                    path.display(),
+                    spec.id
+                ));
+            }
+        }
         let router = TinyRouter::train(&taxonomy).map_err(|e| e.to_string())?;
         Ok(Self {
             taxonomy,
@@ -1064,7 +1086,11 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
     let router = if args.mask_all || !args.world.is_empty() {
         None
     } else {
-        match ChatRouter::load(args.worlds.as_deref()) {
+        match ChatRouter::load(
+            args.worlds.as_deref(),
+            session.model.config().layers,
+            session.model.config().experts,
+        ) {
             Ok(r) => Some(r),
             Err(e) if args.worlds.is_some() => {
                 eprintln!("error: {e}");

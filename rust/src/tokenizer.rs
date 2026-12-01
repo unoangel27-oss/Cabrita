@@ -9,7 +9,25 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::format::Header;
 
-const PRETOKEN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
+/// Pre-tokenizador GPT-2/OLMo (palabras completas, números sin trocear).
+const PRETOKEN_GPT2: &str =
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
+
+/// Pre-tokenizador o200k (`tokenizer.ggml.pre = "gpt-4o"`), el que usa
+/// gpt-oss. Difiere del de GPT-2 en tres reglas que cambian la segmentación:
+/// números en grupos de 1 a 3 dígitos, separación por clase de caja
+/// (Mayúscula/minúscula) y tratamiento explícito de saltos de línea.
+const PRETOKEN_O200K: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+    r"\p{N}{1,3}|",
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|",
+    r"\s*[\r\n]+|",
+    r"\s+(?!\S)|",
+    r"\s+"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,7 +133,18 @@ impl Tokenizer {
             .and_then(Value::as_u64)
             .unwrap_or(bos as u64) as u32;
         let (byte_to_char, char_to_byte) = bytes_to_unicode();
-        let pre = Regex::new(PRETOKEN)
+        // La cabecera declara el pre-tokenizador con el que se entrenó el
+        // modelo; usar otro cambia la segmentación (y con ella la perplejidad).
+        let pre_name = meta
+            .get("tokenizer.ggml.pre")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let pre_src = if pre_name.contains("gpt-4o") || pre_name.contains("o200k") {
+            PRETOKEN_O200K
+        } else {
+            PRETOKEN_GPT2
+        };
+        let pre = Regex::new(pre_src)
             .map_err(|e| Error::new(format!("regex de pre-tokenización inválida: {e}")))?;
         let arch = meta
             .get("general.architecture")

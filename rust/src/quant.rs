@@ -10,13 +10,16 @@ use crate::error::{Error, Result};
 
 pub const QK_K: usize = 256;
 
-const E2M1_FP4: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+pub(crate) const E2M1_FP4: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-fn e8m0_to_f32(e: u8) -> f32 {
-    if e == 0 { 0.0 } else { f32::from_bits((e as u32) << 23) }
+pub(crate) fn e8m0_to_f32(e: u8) -> f32 {
+    if e == 0 {
+        0.0
+    } else {
+        f32::from_bits((e as u32) << 23)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +95,12 @@ impl QuantType {
 
 fn f16_at(bytes: &[u8], off: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([bytes[off], bytes[off + 1]])).to_f32()
+}
+
+/// Igual que `f16_at`, para las rutas SIMD que indexan una fila completa.
+#[inline]
+pub(crate) fn f16_at_slice(bytes: &[u8], off: usize) -> f32 {
+    f16_at(bytes, off)
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
@@ -218,34 +227,54 @@ pub fn dequant_block(qt: QuantType, bytes: &[u8], out: &mut [f32]) -> Result<()>
             Ok(())
         }
         QuantType::Q4K => {
-            if bytes.len() < 144 { return Err(Error::new("bloque Q4_K truncado")); }
+            if bytes.len() < 144 {
+                return Err(Error::new("bloque Q4_K truncado"));
+            }
             let d = f16_at(bytes, 0);
             let dmin = f16_at(bytes, 2);
             let scales = &bytes[4..16];
             let qs = &bytes[16..144];
             let mut sc = [0u8; 8];
             let mut m = [0u8; 8];
-            for i in 0..4 { sc[i] = scales[i] & 63; m[i] = scales[i + 4] & 63; }
-            for i in 0..4 { sc[i + 4] = (scales[i + 8] & 0xF) | ((scales[i] >> 6) << 4); m[i + 4] = (scales[i + 8] >> 4) | ((scales[i + 4] >> 6) << 4); }
+            for i in 0..4 {
+                sc[i] = scales[i] & 63;
+                m[i] = scales[i + 4] & 63;
+            }
+            for i in 0..4 {
+                sc[i + 4] = (scales[i + 8] & 0xF) | ((scales[i] >> 6) << 4);
+                m[i + 4] = (scales[i + 8] >> 4) | ((scales[i + 4] >> 6) << 4);
+            }
             let mut is = 0;
             for chunk in 0..4 {
                 let q = &qs[chunk * 32..chunk * 32 + 32];
-                let d1 = d * sc[is] as f32; let m1 = dmin * m[is] as f32;
-                let d2 = d * sc[is + 1] as f32; let m2 = dmin * m[is + 1] as f32;
-                for l in 0..32 { out[chunk * 64 + l] = d1 * (q[l] & 0xF) as f32 - m1; }
-                for l in 0..32 { out[chunk * 64 + 32 + l] = d2 * (q[l] >> 4) as f32 - m2; }
+                let d1 = d * sc[is] as f32;
+                let m1 = dmin * m[is] as f32;
+                let d2 = d * sc[is + 1] as f32;
+                let m2 = dmin * m[is + 1] as f32;
+                for l in 0..32 {
+                    out[chunk * 64 + l] = d1 * (q[l] & 0xF) as f32 - m1;
+                }
+                for l in 0..32 {
+                    out[chunk * 64 + 32 + l] = d2 * (q[l] >> 4) as f32 - m2;
+                }
                 is += 2;
             }
             Ok(())
         }
         QuantType::Q8_0 => {
-            if bytes.len() < 34 { return Err(Error::new("bloque Q8_0 truncado")); }
+            if bytes.len() < 34 {
+                return Err(Error::new("bloque Q8_0 truncado"));
+            }
             let d = f16_at(bytes, 0);
-            for i in 0..32 { out[i] = d * (bytes[2 + i] as i8 as f32); }
+            for i in 0..32 {
+                out[i] = d * (bytes[2 + i] as i8 as f32);
+            }
             Ok(())
         }
         QuantType::Q5_0 => {
-            if bytes.len() < 22 { return Err(Error::new("bloque Q5_0 truncado")); }
+            if bytes.len() < 22 {
+                return Err(Error::new("bloque Q5_0 truncado"));
+            }
             let d = f16_at(bytes, 0);
             let qh = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
             let qs = &bytes[6..22];
@@ -254,12 +283,15 @@ pub fn dequant_block(qt: QuantType, bytes: &[u8], out: &mut [f32]) -> Result<()>
                 let xh_1 = ((qh >> (i + 16)) & 1) << 4;
                 let q0 = ((qs[i] & 0x0F) as u32 | xh_0) as i32 - 16;
                 let q1 = ((qs[i] >> 4) as u32 | xh_1) as i32 - 16;
-                out[i] = d * q0 as f32; out[i + 16] = d * q1 as f32;
+                out[i] = d * q0 as f32;
+                out[i + 16] = d * q1 as f32;
             }
             Ok(())
         }
         QuantType::Q5_1 => {
-            if bytes.len() < 24 { return Err(Error::new("bloque Q5_1 truncado")); }
+            if bytes.len() < 24 {
+                return Err(Error::new("bloque Q5_1 truncado"));
+            }
             let d = f16_at(bytes, 0);
             let m = f16_at(bytes, 2);
             let qh = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -269,16 +301,23 @@ pub fn dequant_block(qt: QuantType, bytes: &[u8], out: &mut [f32]) -> Result<()>
                 let xh_1 = ((qh >> (i + 16)) & 1) << 4;
                 let q0 = (qs[i] & 0x0F) as u32 | xh_0;
                 let q1 = (qs[i] >> 4) as u32 | xh_1;
-                out[i] = d * q0 as f32 + m; out[i + 16] = d * q1 as f32 + m;
+                out[i] = d * q0 as f32 + m;
+                out[i + 16] = d * q1 as f32 + m;
             }
             Ok(())
         }
         QuantType::MXFP4 => {
-            if bytes.len() < 17 { return Err(Error::new("bloque MXFP4 truncado")); }
+            if bytes.len() < 17 {
+                return Err(Error::new("bloque MXFP4 truncado"));
+            }
             let d = e8m0_to_f32(bytes[0]);
             let qs = &bytes[1..17];
-            for i in 0..16 { out[i] = d * E2M1_FP4[(qs[i] & 0x0F) as usize]; }
-            for i in 0..16 { out[i + 16] = d * E2M1_FP4[(qs[i] >> 4) as usize]; }
+            for i in 0..16 {
+                out[i] = d * E2M1_FP4[(qs[i] & 0x0F) as usize];
+            }
+            for i in 0..16 {
+                out[i + 16] = d * E2M1_FP4[(qs[i] >> 4) as usize];
+            }
             Ok(())
         }
         _ => Err(Error::new("dequant_block solo acepta tipos cuantizados")),
@@ -334,6 +373,29 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     (acc0 + acc1) + (acc2 + acc3)
 }
 
+/// Decuantiza una fila y la multiplica por `x` (ruta escalar de respaldo).
+pub(crate) fn dequant_and_dot(qt: QuantType, row: &[u8], x: &[f32], cols: usize) -> Result<f32> {
+    if matches!(qt, QuantType::F32 | QuantType::F16) {
+        let mut tmp = vec![0.0f32; cols];
+        dequant_row(qt, row, cols, &mut tmp)?;
+        return Ok(dot(&tmp, x));
+    }
+    let bs = qt.block_size();
+    let bb = qt.block_bytes();
+    let blocks = cols.div_ceil(bs);
+    let mut acc = 0.0f32;
+    // El bloque se decuantiza completo (256 valores en los K-quants) y solo
+    // se multiplica la parte válida de la última columna parcial.
+    let mut tmp = [0.0f32; QK_K];
+    for b in 0..blocks {
+        let start = b * bs;
+        let n = bs.min(cols - start);
+        dequant_block(qt, &row[b * bb..b * bb + bb], &mut tmp)?;
+        acc += dot(&tmp[..n], &x[start..start + n]);
+    }
+    Ok(acc)
+}
+
 /// `out[row] = dot(weights[row], x)` con `rows` filas de `cols` elementos.
 pub fn matvec(
     qt: QuantType,
@@ -355,6 +417,10 @@ pub fn matvec(
         return Err(Error::new(
             "matvec: dimensiones de entrada/salida inválidas",
         ));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::gemv::available() && !matches!(qt, QuantType::Q2K | QuantType::Q3K | QuantType::Q6K) {
+        return crate::gemv::matvec_avx2(qt, weights, rows, cols, x, out);
     }
     match qt {
         QuantType::F32 | QuantType::F16 => {
@@ -381,7 +447,7 @@ pub fn matvec(
                 for b in 0..blocks {
                     let start = b * bs;
                     let n = bs.min(cols - start);
-                    dequant_block(qt, &row[b * bb..b * bb + bb], &mut tmp[..n])
+                    dequant_block(qt, &row[b * bb..b * bb + bb], &mut tmp)
                         .expect("bloque cuantizado válido");
                     acc += dot(&tmp[..n], &x[start..start + n]);
                 }
@@ -440,7 +506,7 @@ pub fn matmul(
                 for b in 0..blocks {
                     let start = b * bs;
                     let n = bs.min(cols - start);
-                    dequant_block(qt, &row[b * bb..b * bb + bb], &mut tmp[..n])
+                    dequant_block(qt, &row[b * bb..b * bb + bb], &mut tmp)
                         .expect("bloque cuantizado válido");
                     for (d, xrow) in dst.iter_mut().zip(xs.chunks_exact(cols)).take(seq) {
                         *d += dot(&tmp[..n], &xrow[start..start + n]);
@@ -508,7 +574,8 @@ mod tests {
     }
 
     #[test]
-    fn matmul_f32_matches_matvec() {        let rows = 3;
+    fn matmul_f32_matches_matvec() {
+        let rows = 3;
         let cols = 8;
         let mut w = vec![0.0f32; rows * cols];
         for (i, v) in w.iter_mut().enumerate() {
@@ -563,7 +630,7 @@ mod tests {
         let mut bytes = Vec::new();
         for _ in 0..2 {
             bytes.push(127); // 2^(127-127) = 1.0
-            // nibble bajo = 2 (1.0), nibble alto = 4 (2.0)
+                             // nibble bajo = 2 (1.0), nibble alto = 4 (2.0)
             bytes.extend(std::iter::repeat(0x42u8).take(16));
         }
         let mut out = vec![0.0f32; cols];

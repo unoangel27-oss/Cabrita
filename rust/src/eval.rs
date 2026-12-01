@@ -18,6 +18,36 @@ pub struct PerplexityReport {
     pub text_bytes: usize,
 }
 
+/// Distribución top-k de un token candidato, lista para comparar con otro
+/// runtime (llama.cpp) sin compartir el muestreador de chat.
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenProb {
+    pub id: u32,
+    pub token: String,
+    pub logit: f32,
+    pub logprob: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PositionProbs {
+    pub position: usize,
+    /// Token que realmente ocupa la posición siguiente; `None` en la última
+    /// posición del prompt (no hay verdad de referencia).
+    pub target: Option<u32>,
+    pub top: Vec<TokenProb>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParityReport {
+    pub model: String,
+    pub density: String,
+    pub prompt_tokens: Vec<u32>,
+    pub prompt_text: String,
+    pub positions: Vec<PositionProbs>,
+    pub continuation: Vec<TokenProb>,
+    pub continuation_text: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct QaItem {
     #[serde(default)]
@@ -63,13 +93,72 @@ fn new_cache(model: &OlmoeModel, ctx: usize) -> KvCache {
     KvCache::new(cfg.layers, cfg.kv_heads, cfg.head_dim, ctx)
 }
 
-/// Perplejidad sobre un texto; el texto debe caber en `ctx` tokens.
+/// Perplejidad sobre un texto, en trozos de `ctx` tokens sin solape (el primer
+/// token de cada trozo no se puntúa), igual que `llama-perplexity`.
 pub fn perplexity(model: &mut OlmoeModel, text: &str, ctx: usize) -> Result<PerplexityReport> {
     let tokens = model.tokenizer.encode(text);
+    perplexity_tokens(model, &tokens, ctx, text.len())
+}
+
+/// Perplejidad sobre una secuencia de ids ya tokenizada. Sirve para comparar
+/// con otro tokenizador (llama.cpp) sin que las diferencias de segmentación
+/// contaminen la métrica.
+pub fn perplexity_tokens(
+    model: &mut OlmoeModel,
+    tokens: &[u32],
+    ctx: usize,
+    text_bytes: usize,
+) -> Result<PerplexityReport> {
+    if ctx < 2 {
+        return Err(Error::new("ctx debe ser al menos 2 para la perplejidad"));
+    }
+    let tokens = tokens.to_vec();
     if tokens.len() < 2 {
         return Err(Error::new(
             "el texto de evaluación necesita al menos dos tokens",
         ));
+    }
+    let mut nll = 0.0f64;
+    let mut predicted = 0usize;
+    for chunk in tokens.chunks(ctx) {
+        if chunk.len() < 2 {
+            continue;
+        }
+        let mut cache = new_cache(model, ctx);
+        for i in 0..chunk.len() - 1 {
+            let logits = model.forward_token(chunk[i], &mut cache)?;
+            nll -= log_softmax_at(&logits, chunk[i + 1] as usize)?;
+        }
+        predicted += chunk.len() - 1;
+    }
+    if predicted == 0 {
+        return Err(Error::new("no hay tokens evaluables en el texto"));
+    }
+    Ok(PerplexityReport {
+        model: model.ukj.model_id().to_string(),
+        density: model.density().to_string(),
+        tokens: predicted,
+        nll,
+        perplexity: (nll / predicted as f64).exp(),
+        text_bytes,
+    })
+}
+
+/// Top-k (id, logit y log-probabilidad) para cada posición de `text`.
+///
+/// Consume el texto token a token: la posición `p` es la distribución que
+/// predice el token que ocupa `p + 1`, de modo que `positions[p].target` es
+/// `tokens[p + 1]`. Con `max_positions` se evalúan solo las últimas.
+pub fn token_probs(
+    model: &mut OlmoeModel,
+    text: &str,
+    ctx: usize,
+    top_k: usize,
+    max_positions: Option<usize>,
+) -> Result<ParityReport> {
+    let tokens = model.tokenizer.encode(text);
+    if tokens.len() < 2 {
+        return Err(Error::new("el texto necesita al menos dos tokens"));
     }
     if tokens.len() > ctx {
         return Err(Error::new(format!(
@@ -77,21 +166,101 @@ pub fn perplexity(model: &mut OlmoeModel, text: &str, ctx: usize) -> Result<Perp
             tokens.len()
         )));
     }
+    let scored = tokens.len();
+    let first = match max_positions {
+        Some(n) if n < scored => scored - n,
+        _ => 0,
+    };
     let mut cache = new_cache(model, ctx);
-    let mut nll = 0.0f64;
-    for i in 0..tokens.len() - 1 {
+    let mut positions = Vec::with_capacity(scored - first);
+    for i in 0..scored {
         let logits = model.forward_token(tokens[i], &mut cache)?;
-        nll -= log_softmax_at(&logits, tokens[i + 1] as usize)?;
+        if i >= first {
+            positions.push(PositionProbs {
+                position: i,
+                target: tokens.get(i + 1).copied(),
+                top: top_k_of(model, &logits, top_k),
+            });
+        }
     }
-    let predicted = (tokens.len() - 1) as f64;
-    Ok(PerplexityReport {
+    Ok(ParityReport {
         model: model.ukj.model_id().to_string(),
         density: model.density().to_string(),
-        tokens: tokens.len() - 1,
-        nll,
-        perplexity: (nll / predicted).exp(),
-        text_bytes: text.len(),
+        prompt_tokens: tokens.clone(),
+        prompt_text: model.tokenizer.decode(&tokens),
+        positions,
+        continuation: Vec::new(),
+        continuation_text: String::new(),
     })
+}
+
+/// Genera `n` tokens por argmax desde `text` y devuelve su distribución.
+pub fn greedy(
+    model: &mut OlmoeModel,
+    text: &str,
+    ctx: usize,
+    top_k: usize,
+    n: usize,
+) -> Result<ParityReport> {
+    let tokens = model.tokenizer.encode(text);
+    if tokens.is_empty() {
+        return Err(Error::new("el texto no produce tokens"));
+    }
+    if tokens.len() + n > ctx {
+        return Err(Error::new(format!(
+            "el texto ({}) y {n} tokens generados no caben en ctx={ctx}",
+            tokens.len()
+        )));
+    }
+    let mut cache = new_cache(model, ctx);
+    let mut sequence = tokens.clone();
+    let mut continuation = Vec::with_capacity(n);
+    let logits = model.forward_tokens(&tokens, &mut cache)?;
+    let mut logits = logits;
+    for _ in 0..n {
+        let top = top_k_of(model, &logits, top_k);
+        let next = top[0].id;
+        sequence.push(next);
+        continuation.push(top[0].clone());
+        if next == model.tokenizer.eos() {
+            break;
+        }
+        logits = model.forward_token(next, &mut cache)?;
+    }
+    Ok(ParityReport {
+        model: model.ukj.model_id().to_string(),
+        density: model.density().to_string(),
+        prompt_tokens: tokens,
+        prompt_text: model
+            .tokenizer
+            .decode(&sequence[..sequence.len() - continuation.len()]),
+        positions: Vec::new(),
+        continuation,
+        continuation_text: model.tokenizer.decode(&sequence),
+    })
+}
+
+fn top_k_of(model: &OlmoeModel, logits: &[f32], k: usize) -> Vec<TokenProb> {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| {
+        logits[b]
+            .partial_cmp(&logits[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    order.truncate(k.max(1).min(order.len()));
+    let max = logits[order[0]] as f64;
+    let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
+    let lse = max + sum.ln();
+    order
+        .into_iter()
+        .map(|id| TokenProb {
+            id: id as u32,
+            token: model.tokenizer.decode(&[id as u32]),
+            logit: logits[id],
+            logprob: (logits[id] as f64 - lse) as f32,
+        })
+        .collect()
 }
 
 fn continuation_score(

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 
 use cabrita::chat::{ChatSession, GenOptions, TurnMetrics};
-use cabrita::eval::{perplexity, qa, QaItem};
+use cabrita::eval::{greedy, perplexity_tokens, qa, token_probs, QaItem};
 use cabrita::memory;
 use cabrita::model::{rss_bytes, OlmoeModel};
 use cabrita::operators::{read_log, OperatorConfig, OperatorEvent, SessionLog, TicsTracker};
@@ -53,8 +53,52 @@ enum Command {
     Tics(TicsArgs),
     /// Diagnóstico del backend Vulkan
     Vulkan(VulkanArgs),
+    /// Top-k por posición y continuación codiciosa, para comparar con llama.cpp
+    Parity(ParityArgs),
+    /// Tokeniza sin ejecutar el modelo (para comparar segmentaciones)
+    Tokenize(TokenizeArgs),
     /// Memoria persistente (.mem) — F2.1 toji
     Memory(MemoryArgs),
+}
+
+#[derive(Args)]
+struct TokenizeArgs {
+    /// Modelo .ukj
+    file: PathBuf,
+    /// Texto a tokenizar
+    #[arg(long, conflicts_with = "text_file")]
+    text: Option<String>,
+    /// Archivo con el texto a tokenizar
+    #[arg(long)]
+    text_file: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    no_verify_payload: bool,
+}
+
+#[derive(Args)]
+struct ParityArgs {
+    /// Modelo .ukj
+    file: PathBuf,
+    /// Texto exacto que se procesa (sin plantilla de chat)
+    #[arg(long)]
+    text: String,
+    #[arg(long, default_value_t = 512)]
+    ctx: usize,
+    /// Tokens candidatos por posición
+    #[arg(long, default_value_t = 5)]
+    top_k: usize,
+    /// Evalúa solo las últimas N posiciones del prompt
+    #[arg(long)]
+    positions: Option<usize>,
+    /// Genera N tokens por argmax (temperatura 0)
+    #[arg(long, default_value_t = 0)]
+    max_tokens: usize,
+    #[arg(long)]
+    no_verify_payload: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -127,6 +171,9 @@ struct ChatArgs {
     seed: u64,
     #[arg(long, default_value_t = 1024)]
     ctx: usize,
+    /// Caché LRU de expertos residentes (MB; 0 = streaming con MADV_DONTNEED)
+    #[arg(long, default_value_t = 3072)]
+    expert_cache_mb: usize,
     /// Salida JSON (respuesta + métricas)
     #[arg(long)]
     json: bool,
@@ -195,6 +242,9 @@ struct BenchArgs {
     /// Presupuesto de caché de pesos en Vulkan (MB)
     #[arg(long, default_value_t = 4096)]
     vulkan_cache_mb: u64,
+    /// Caché LRU de expertos residentes (MB; 0 = streaming con MADV_DONTNEED)
+    #[arg(long, default_value_t = 3072)]
+    expert_cache_mb: usize,
 }
 
 #[derive(Args)]
@@ -417,8 +467,14 @@ enum EvalCommand {
         /// Modelo .ukj
         file: PathBuf,
         /// Texto de evaluación en UTF-8
-        #[arg(long)]
-        text: PathBuf,
+        #[arg(long, required_unless_present = "ids")]
+        text: Option<PathBuf>,
+        /// JSON con los ids exactos a evaluar (misma tokenización que el maestro)
+        #[arg(long, conflicts_with = "text")]
+        ids: Option<PathBuf>,
+        /// Bytes del texto original (tokens por byte en el informe)
+        #[arg(long, default_value_t = 0)]
+        text_bytes: usize,
         #[arg(long, default_value_t = 512)]
         ctx: usize,
         /// Omite la verificación SHA-256 al abrir
@@ -878,12 +934,10 @@ fn find_taxonomy_path(explicit: Option<&Path>, arch: &str) -> Result<PathBuf, St
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    let cwd = std::env::current_dir().map_err(|e| format!("no se puede leer el directorio actual: {e}"))?;
-    find_taxonomy_in(&cwd, arch).ok_or_else(|| {
-        format!(
-            "no se encontró worlds/{arch}.json; pasa --worlds o usa --world"
-        )
-    })
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("no se puede leer el directorio actual: {e}"))?;
+    find_taxonomy_in(&cwd, arch)
+        .ok_or_else(|| format!("no se encontró worlds/{arch}.json; pasa --worlds o usa --world"))
 }
 
 /// Busca `worlds/<arch>.json` subiendo desde `base` hasta dos niveles.
@@ -1086,6 +1140,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
             }
         }
     }
+    session.model.set_expert_cache_mb(args.expert_cache_mb);
     if args.backend == "vulkan" {
         match session.model.enable_vulkan(args.vulkan_cache_mb) {
             Ok(info) => eprintln!(
@@ -1118,8 +1173,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
                         t.architecture.as_deref().unwrap_or("?")
                     ))
                 }
-            })
-        {
+            }) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1402,6 +1456,7 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
             }
         }
     }
+    session.model.set_expert_cache_mb(args.expert_cache_mb);
     let load_ms = start.elapsed().as_secs_f64() * 1000.0;
     let opts = GenOptions {
         max_tokens: args.tokens,
@@ -1415,6 +1470,27 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
     let result = session.respond(&args.prompt, &opts, |_| {});
     match result {
         Ok((response, metrics)) => {
+            if std::env::var("CABRITA_PROFILE").is_ok() {
+                let (ns, calls, ex, at, out) = session.model.profile_matvec();
+                let tokens = metrics.prompt_tokens + metrics.generated_tokens;
+                eprintln!(
+                    "perfil: matvec {calls} llamadas · {:.1} ms totales · {:.1} ms/token (expertos {:.1} · atención {:.1} · salida {:.1})",
+                    ns as f64 / 1e6,
+                    ns as f64 / 1e6 / tokens as f64,
+                    ex as f64 / 1e6 / tokens as f64,
+                    at as f64 / 1e6 / tokens as f64,
+                    out as f64 / 1e6 / tokens as f64,
+                );
+                let core = session.model.profile_core_ns();
+                let (norm, layer, moe) = session.model.profile_phases();
+                eprintln!(
+                    "perfil: núcleo {:.1} · norma {:.1} · capas {:.1} · moe {:.1} ms/token",
+                    core as f64 / 1e6 / tokens as f64,
+                    norm as f64 / 1e6 / tokens as f64,
+                    layer as f64 / 1e6 / tokens as f64,
+                    moe as f64 / 1e6 / tokens as f64
+                );
+            }
             if args.json {
                 print_json(&serde_json::json!({
                     "load_ms": load_ms,
@@ -1690,11 +1766,115 @@ fn cmd_serve(args: ServeArgs) -> ExitCode {
     }
 }
 
+fn cmd_tokenize(args: TokenizeArgs) -> ExitCode {
+    let verify = !args.no_verify_payload;
+    let model = match OlmoeModel::open_with_verify(&args.file, verify, verify) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let text = match (&args.text, &args.text_file) {
+        (Some(t), _) => t.clone(),
+        (None, Some(p)) => match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: no se puede leer {}: {e}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+        (None, None) => {
+            eprintln!("error: indica --text o --text-file");
+            return ExitCode::from(2);
+        }
+    };
+    let ids = model.tokenizer.encode(&text);
+    if args.json {
+        print_json(&serde_json::json!({
+            "tokens": ids.len(),
+            "ids": ids,
+            "text": text,
+        }));
+    } else {
+        println!("{} tokens", ids.len());
+        for id in &ids {
+            println!("{id:>7} {:?}", model.tokenizer.decode(&[*id]));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_parity(args: ParityArgs) -> ExitCode {
+    let verify = !args.no_verify_payload;
+    let mut model = match OlmoeModel::open_with_verify(&args.file, verify, verify) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let report = if args.max_tokens > 0 {
+        greedy(
+            &mut model,
+            &args.text,
+            args.ctx,
+            args.top_k,
+            args.max_tokens,
+        )
+    } else {
+        token_probs(&mut model, &args.text, args.ctx, args.top_k, args.positions)
+    };
+    let report = match report {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.json {
+        print_json(&serde_json::to_value(&report).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "prompt: {} tokens · {}",
+        report.prompt_tokens.len(),
+        report.prompt_text.escape_debug()
+    );
+    for pos in &report.positions {
+        match pos.target {
+            Some(target) => println!(
+                "pos {} → target {} {:?}",
+                pos.position,
+                target,
+                model.tokenizer.decode(&[target])
+            ),
+            None => println!("pos {} → fin del prompt", pos.position),
+        }
+        for t in &pos.top {
+            println!(
+                "   {:>7} {:>5} {:>10.4} {:?}",
+                t.id, t.id, t.logprob, t.token
+            );
+        }
+    }
+    if !report.continuation.is_empty() {
+        println!("continuación:");
+        for t in &report.continuation {
+            println!("   {:>7} {:>10.4} {:?}", t.id, t.logprob, t.token);
+        }
+        println!("texto: {}", report.continuation_text.escape_debug());
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_eval(args: EvalArgs) -> ExitCode {
     match args.command {
         EvalCommand::Perplexity {
             file,
             text,
+            ids,
+            text_bytes,
             ctx,
             no_verify_payload,
             json,
@@ -1707,14 +1887,41 @@ fn cmd_eval(args: EvalArgs) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let corpus = match std::fs::read_to_string(&text) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("error: no se puede leer {}: {e}", text.display());
+            let result = match (&text, &ids) {
+                (Some(text), _) => match std::fs::read_to_string(text) {
+                    Ok(corpus) => {
+                        let bytes = if text_bytes == 0 {
+                            corpus.len()
+                        } else {
+                            text_bytes
+                        };
+                        let tokens = model.tokenizer.encode(&corpus);
+                        perplexity_tokens(&mut model, &tokens, ctx, bytes)
+                    }
+                    Err(e) => {
+                        eprintln!("error: no se puede leer {}: {e}", text.display());
+                        return ExitCode::from(2);
+                    }
+                },
+                (None, Some(ids_path)) => match std::fs::read_to_string(ids_path) {
+                    Ok(raw) => match serde_json::from_str::<Vec<u32>>(&raw) {
+                        Ok(tokens) => perplexity_tokens(&mut model, &tokens, ctx, text_bytes),
+                        Err(e) => {
+                            eprintln!("error: ids inválidos en {}: {e}", ids_path.display());
+                            return ExitCode::from(2);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("error: no se puede leer {}: {e}", ids_path.display());
+                        return ExitCode::from(2);
+                    }
+                },
+                (None, None) => {
+                    eprintln!("error: indica --text o --ids");
                     return ExitCode::from(2);
                 }
             };
-            match perplexity(&mut model, &corpus, ctx) {
+            match result {
                 Ok(report) => {
                     if json {
                         print_json(&serde_json::to_value(&report).unwrap_or_default());
@@ -2210,6 +2417,8 @@ fn main() -> ExitCode {
         Command::Serve(args) => cmd_serve(args),
         Command::Tics(args) => cmd_tics(args),
         Command::Vulkan(args) => cmd_vulkan(args),
+        Command::Parity(args) => cmd_parity(args),
+        Command::Tokenize(args) => cmd_tokenize(args),
     }
 }
 
@@ -2234,10 +2443,7 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "cabrita-tax-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("cabrita-tax-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("worlds")).unwrap();
         dir
@@ -2281,7 +2487,11 @@ mod tests {
     #[test]
     fn gpt_oss_usa_su_taxonomia_cuando_existe() {
         let dir = temp_dir("gpt-oss-propia");
-        std::fs::write(dir.join("worlds/gpt-oss.json"), taxonomy_json("gpt-oss", 24)).unwrap();
+        std::fs::write(
+            dir.join("worlds/gpt-oss.json"),
+            taxonomy_json("gpt-oss", 24),
+        )
+        .unwrap();
         let router = ChatRouter::load_in(&dir, None, "gpt-oss", 24, 32)
             .expect("la taxonomía propia es válida");
         assert!(router.is_some(), "debe cargar worlds/gpt-oss.json");

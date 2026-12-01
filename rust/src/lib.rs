@@ -4,6 +4,7 @@ pub mod container;
 pub mod error;
 pub mod eval;
 pub mod format;
+pub mod gemv;
 pub mod inspect;
 pub mod memory;
 pub mod model;

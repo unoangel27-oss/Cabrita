@@ -59,7 +59,8 @@ subparameters, routes/worlds, operators and `p_p` quantization.
 
     - [x] `gpt-oss` architecture detected from the header: 24 blocks, GQA 64/8, attention sinks, alternating sliding window 128, top-4 MoE with biased router and clipped activation, YaRN RoPE (32/4096), harmony chat with `final`-channel filtering.
     - [x] `p1_p`, `p8_p` and `p12_p` converted and exercised with real chat; `p_p` does not requantize, so the payload is identical across densities. Measured on CPU: 1.02–1.10 tok/s decode for `p1_p`, 0.78–0.91 for `p8_p` and 0.88 for `p12_p` (spread is load/noise, the arithmetic is identical), ~1.24 GB peak RSS and 70–88 s prefill for a 71-token prompt. A 256-token Spanish prompt on `p8_p` returned a complete four-line poem and stopped at eos.
-    - [x] Streaming per block: each layer's experts are released with `MADV_DONTNEED`, keeping peak RSS around 1.2 GB for an 11 GB model.
+    - [x] Streaming per block: each layer's experts are released with `MADV_DONTNEED`, keeping peak RSS around 1.2 GB for an 11 GB model. Optional bounded LRU expert cache (`--expert-cache-mb`, default 3 GB) keeps the hot experts resident instead.
+    - [x] Phase 3 so far: AVX2+FMA fused quantized GEMV for Q4_K/Q5_0/Q5_1/Q8_0/MXFP4 (decode **1.15 → 5.3 tok/s** at 5.2 GB RSS (4.2 tok/s at 1.16 GB)) and the o200k pre-tokenizer fix that makes Cabrita produce the **same token ids as llama.cpp**. Parity harness in `benchmarks/parity/compare_parity.py`; details and open items in [fase3-paridad-y-gemv.md](fase3-paridad-y-gemv.md).
     - [x] World taxonomy bound to the model architecture (`worlds/<arch>.json`); gpt-oss never inherits `worlds/olmoe.json`.
 
 ## Next steps
@@ -68,6 +69,7 @@ subparameters, routes/worlds, operators and `p_p` quantization.
 2. Publish the MkDocs site.
 3. Phase 3 — “gpt-oss usable”: see the [Roadmap](roadmap.md). The measured
    baseline is llama.cpp at **11.1–11.4 tok/s** with **11.8 GB** RSS versus
-   Cabrita at **0.9 tok/s** with **1.24 GB** RSS on the same GGUF. The next
-   work is numerical parity, quantized SIMD kernels, batched prefill, a
-   multi-world converter and an Ollama-style product.
+   Cabrita at **5.3 tok/s** with **5.2 GB** RSS on the same GGUF (4.2 tok/s with 1.16 GB). Done:
+   quantized SIMD kernels, bounded expert cache and the parity harness.
+   Remaining: integer `q8_K` dots to reach 6 tok/s, batched prefill (F3.3), the
+   multi-world converter (F3.4) and the product layer.

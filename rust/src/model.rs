@@ -32,6 +32,97 @@ pub(crate) const MADV_WILLNEED: i32 = 3;
 #[cfg(not(unix))]
 pub(crate) const MADV_DONTNEED: i32 = 4;
 
+/// Presupuesto por defecto de la caché de expertos (MB). `0` vuelve al
+/// streaming capa a capa con `MADV_DONTNEED`.
+pub const DEFAULT_EXPERT_CACHE_MB: usize = 3072;
+
+fn expert_cache_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("CABRITA_EXPERT_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_EXPERT_CACHE_MB)
+            * 1024
+            * 1024
+    })
+}
+
+/// Caché LRU de subparámetros: guarda qué expertos siguen desplegados y
+/// suelta (`MADV_DONTNEED`) los menos usados cuando se excede el presupuesto.
+/// Así el RSS queda acotado sin liberar y volver a tocar toda la capa en cada
+/// token.
+struct ExpertCache {
+    budget: usize,
+    bytes: usize,
+    entries: std::collections::VecDeque<(usize, usize)>,
+    ranges: std::collections::HashMap<(usize, usize), Vec<(usize, usize, usize)>>,
+}
+
+impl ExpertCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            bytes: 0,
+            entries: std::collections::VecDeque::new(),
+            ranges: std::collections::HashMap::new(),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.budget > 0
+    }
+
+    /// Registra `key` (MRU) y devuelve los rangos de los expertos desalojados.
+    fn touch(
+        &mut self,
+        key: (usize, usize),
+        ranges: Vec<(usize, usize, usize)>,
+    ) -> Vec<Vec<(usize, usize, usize)>> {
+        if !self.enabled() {
+            return Vec::new();
+        }
+        if let Some(pos) = self.entries.iter().position(|&k| k == key) {
+            self.entries.remove(pos);
+            self.entries.push_back(key);
+            return Vec::new();
+        }
+        let bytes: usize = ranges.iter().map(|r| r.2).sum();
+        self.ranges.insert(key, ranges);
+        self.entries.push_back(key);
+        self.bytes += bytes;
+        let mut evicted = Vec::new();
+        while self.bytes > self.budget {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            if old == key {
+                self.entries.push_back(old);
+                break;
+            }
+            if let Some(rs) = self.ranges.remove(&old) {
+                self.bytes -= rs.iter().map(|r| r.2).sum::<usize>();
+                evicted.push(rs);
+            }
+        }
+        evicted
+    }
+
+    fn is_resident(&self, key: (usize, usize)) -> bool {
+        self.ranges.contains_key(&key)
+    }
+}
+
+fn profile_enabled() -> bool {
+    static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| std::env::var("CABRITA_PROFILE").is_ok())
+}
+
+fn stream_layers() -> bool {
+    static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STREAM.get_or_init(|| std::env::var("CABRITA_NO_STREAM").is_err())
+}
+
 /// `madvise` portátil: en Windows es un no-op; la carga se hace tocando páginas.
 #[cfg(unix)]
 pub(crate) unsafe fn madvise_range(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32 {
@@ -451,6 +542,18 @@ pub struct OlmoeModel {
     tics_actions: Cell<u64>,
     /// Backend Vulkan opcional; None usa la ruta CPU.
     vulkan: RefCell<Option<crate::vulkan::VulkanBackend>>,
+    /// Caché LRU acotada de subparámetros (expertos) residentes.
+    expert_cache: RefCell<ExpertCache>,
+    /// Contadores de perfilado (ns dentro de matvec y número de llamadas).
+    profile_ns: Cell<u64>,
+    profile_calls: Cell<u64>,
+    profile_expert_ns: Cell<u64>,
+    profile_attn_ns: Cell<u64>,
+    profile_out_ns: Cell<u64>,
+    profile_core_ns: Cell<u64>,
+    profile_norm_ns: Cell<u64>,
+    profile_layer_ns: Cell<u64>,
+    profile_moe_ns: Cell<u64>,
 }
 
 impl OlmoeModel {
@@ -730,11 +833,19 @@ impl OlmoeModel {
             .model
             .metadata
             .as_object()
-            .map(|m| m.get("general.architecture").and_then(Value::as_str).unwrap_or(""))
+            .map(|m| {
+                m.get("general.architecture")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            })
             .unwrap_or("");
 
         let (cfg, model_type, gptoss) = if arch == "olmoe" || arch == "OLMoE" {
-            (OlmoeConfig::from_header(&primary.header)?, ModelType::Olmoe, None)
+            (
+                OlmoeConfig::from_header(&primary.header)?,
+                ModelType::Olmoe,
+                None,
+            )
         } else if arch == "gpt-oss" || arch == "gpt_oss" {
             let (cfg, params) = GptOssConfig::from_header(&primary.header)?.into_parts();
             (cfg, ModelType::GptOss, Some(params))
@@ -742,7 +853,6 @@ impl OlmoeModel {
             return Err(Error::new(format!(
                 "arquitectura '{arch}' no soportada. Use olmoe o gpt-oss"
             )));
-
         };
 
         let tokenizer = Tokenizer::from_header(&primary.header)?;
@@ -777,6 +887,16 @@ impl OlmoeModel {
             operator_log: RefCell::new(None),
             tics_actions: Cell::new(0),
             vulkan: RefCell::new(None),
+            expert_cache: RefCell::new(ExpertCache::new(expert_cache_bytes())),
+            profile_ns: Cell::new(0),
+            profile_calls: Cell::new(0),
+            profile_expert_ns: Cell::new(0),
+            profile_attn_ns: Cell::new(0),
+            profile_out_ns: Cell::new(0),
+            profile_core_ns: Cell::new(0),
+            profile_norm_ns: Cell::new(0),
+            profile_layer_ns: Cell::new(0),
+            profile_moe_ns: Cell::new(0),
         })
     }
 
@@ -951,6 +1071,48 @@ impl OlmoeModel {
         self.tics_actions.get()
     }
 
+    /// (nanosegundos, llamadas) acumulados en `matvec`/`matvec_slice` cuando
+    /// `CABRITA_PROFILE` está definido.
+    pub fn profile_matvec(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.profile_ns.get(),
+            self.profile_calls.get(),
+            self.profile_expert_ns.get(),
+            self.profile_attn_ns.get(),
+            self.profile_out_ns.get(),
+        )
+    }
+
+    pub fn profile_core_ns(&self) -> u64 {
+        self.profile_core_ns.get()
+    }
+
+    /// (norma, capa completa, moe completa) en ns.
+    pub fn profile_phases(&self) -> (u64, u64, u64) {
+        (
+            self.profile_norm_ns.get(),
+            self.profile_layer_ns.get(),
+            self.profile_moe_ns.get(),
+        )
+    }
+
+    fn profile_add(&self, name: &str, started: Instant) {
+        if !profile_enabled() {
+            return;
+        }
+        let ns = started.elapsed().as_nanos() as u64;
+        self.profile_ns.set(self.profile_ns.get() + ns);
+        self.profile_calls.set(self.profile_calls.get() + 1);
+        if name.contains("_exps.") {
+            self.profile_expert_ns
+                .set(self.profile_expert_ns.get() + ns);
+        } else if name.starts_with("blk.") && name.contains("attn_") {
+            self.profile_attn_ns.set(self.profile_attn_ns.get() + ns);
+        } else if name == "output.weight" {
+            self.profile_out_ns.set(self.profile_out_ns.get() + ns);
+        }
+    }
+
     pub fn operator_log_path(&self) -> Option<PathBuf> {
         self.operator_log
             .borrow()
@@ -1062,6 +1224,60 @@ impl OlmoeModel {
         self.expert_mask.as_deref()
     }
 
+    /// Ajusta el presupuesto de la caché de expertos (MB; 0 = streaming).
+    pub fn set_expert_cache_mb(&mut self, mb: usize) {
+        self.expert_cache
+            .replace(ExpertCache::new(mb.saturating_mul(1024 * 1024)));
+    }
+
+    pub fn expert_cache_mb(&self) -> usize {
+        self.expert_cache.borrow().budget / (1024 * 1024)
+    }
+
+    /// Rangos de páginas (parte, inicio alineado, longitud) de un experto.
+    fn expert_slab_pages(&self, layer: usize, expert: usize) -> Vec<(usize, usize, usize)> {
+        let page = PAGE_SIZE as usize;
+        let experts = self.cfg.experts.max(1);
+        let mut out = Vec::with_capacity(3);
+        for (part_idx, offset, len) in self.expert_ranges(layer) {
+            let part = &self.parts[part_idx];
+            let base = part.payload_offset + offset;
+            let slab = len / experts;
+            if slab == 0 {
+                continue;
+            }
+            let start = base + expert * slab;
+            let aligned = start & !(page - 1);
+            let end = (start + slab + page - 1) & !(page - 1);
+            if end > aligned {
+                out.push((part_idx, aligned, end - aligned));
+            }
+        }
+        out
+    }
+
+    /// Marca `(layer, expert)` como usado y suelta los expertos más antiguos
+    /// si el presupuesto se desborda.
+    fn touch_expert(&self, layer: usize, expert: usize) {
+        if !self.expert_cache.borrow().enabled() {
+            return;
+        }
+        let ranges = self.expert_slab_pages(layer, expert);
+        let evicted = self
+            .expert_cache
+            .borrow_mut()
+            .touch((layer, expert), ranges);
+        for rs in evicted {
+            for (part_idx, start, len) in rs {
+                let part = &self.parts[part_idx];
+                let ptr = unsafe { part.mmap.as_ptr().add(start) as *mut std::ffi::c_void };
+                unsafe {
+                    madvise_range(ptr, len, MADV_DONTNEED);
+                }
+            }
+        }
+    }
+
     fn norm_weight(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.tensor_info(name)?;
         if t.rows != 1 {
@@ -1073,9 +1289,14 @@ impl OlmoeModel {
     }
 
     fn rmsnorm(&self, x: &[f32], name: &str) -> Result<Vec<f32>> {
+        let started = Instant::now();
         let w = self.norm_weight(name)?;
         let mut out = x.to_vec();
         rmsnorm_inplace(&mut out, &w, self.cfg.eps);
+        if profile_enabled() {
+            self.profile_norm_ns
+                .set(self.profile_norm_ns.get() + started.elapsed().as_nanos() as u64);
+        }
         Ok(out)
     }
 
@@ -1096,10 +1317,14 @@ impl OlmoeModel {
             )));
         }
         let bytes = self.tensor_bytes(name)?;
-        if let Some(gpu) = self.vulkan.borrow_mut().as_mut() {
-            return gpu.matvec(name, t.qt, bytes, 0, t.rows, t.cols, x, out);
-        }
-        quant::matvec(t.qt, bytes, t.rows, t.cols, x, out)
+        let started = Instant::now();
+        let result = if let Some(gpu) = self.vulkan.borrow_mut().as_mut() {
+            gpu.matvec(name, t.qt, bytes, 0, t.rows, t.cols, x, out)
+        } else {
+            quant::matvec(t.qt, bytes, t.rows, t.cols, x, out)
+        };
+        self.profile_add(name, started);
+        result
     }
 
     /// Matvec sobre un rango de bytes del tensor (una fila o un experto).
@@ -1125,17 +1350,21 @@ impl OlmoeModel {
             )));
         }
         let bytes = self.tensor_bytes(name)?;
-        if let Some(gpu) = self.vulkan.borrow_mut().as_mut() {
-            return gpu.matvec(name, t.qt, bytes, byte_offset, rows, cols, x, out);
-        }
-        quant::matvec(
-            t.qt,
-            &bytes[byte_offset..byte_offset + len],
-            rows,
-            cols,
-            x,
-            out,
-        )
+        let started = Instant::now();
+        let result = if let Some(gpu) = self.vulkan.borrow_mut().as_mut() {
+            gpu.matvec(name, t.qt, bytes, byte_offset, rows, cols, x, out)
+        } else {
+            quant::matvec(
+                t.qt,
+                &bytes[byte_offset..byte_offset + len],
+                rows,
+                cols,
+                x,
+                out,
+            )
+        };
+        self.profile_add(name, started);
+        result
     }
 
     fn embedding(&self, token: u32) -> Result<Vec<f32>> {
@@ -1186,8 +1415,9 @@ impl OlmoeModel {
             h = self.layer_forward(layer, &h, pos, cache)?;
             // Streaming por bloques: en gpt-oss cada capa se procesa y sus
             // expertos se sueltan antes de pasar a la siguiente, de modo que
-            // el RSS no acumula los 24 bloques del modelo.
-            if self.gptoss.is_some() {
+            // el RSS no acumula los 24 bloques del modelo. `CABRITA_NO_STREAM`
+            // desactiva la liberación para medir el coste del refault.
+            if self.gptoss.is_some() && stream_layers() && !self.expert_cache.borrow().enabled() {
                 self.madvise_layer_experts(layer, MADV_DONTNEED);
             }
         }
@@ -1270,6 +1500,23 @@ impl OlmoeModel {
         cache: &mut KvCache,
         gp: &GptOssParams,
     ) -> Result<Vec<f32>> {
+        let layer_started = Instant::now();
+        let result = self.layer_forward_gptoss_inner(layer, h, pos, cache, gp);
+        if profile_enabled() {
+            self.profile_layer_ns
+                .set(self.profile_layer_ns.get() + layer_started.elapsed().as_nanos() as u64);
+        }
+        result
+    }
+
+    fn layer_forward_gptoss_inner(
+        &self,
+        layer: usize,
+        h: &[f32],
+        pos: usize,
+        cache: &mut KvCache,
+        gp: &GptOssParams,
+    ) -> Result<Vec<f32>> {
         let p = |s: &str| format!("blk.{layer}.{s}");
         let hidden = self.cfg.hidden;
         let hd = self.cfg.head_dim;
@@ -1304,9 +1551,13 @@ impl OlmoeModel {
         } else {
             None
         };
-        let attn = attention_heads_sinks(
-            &q, cache, layer, pos, heads, kv_heads, hd, &sinks, window,
-        );
+        let core_start = Instant::now();
+        let attn =
+            attention_heads_sinks(&q, cache, layer, pos, heads, kv_heads, hd, &sinks, window);
+        if profile_enabled() {
+            self.profile_core_ns
+                .set(self.profile_core_ns.get() + core_start.elapsed().as_nanos() as u64);
+        }
 
         let mut ao = vec![0.0f32; hidden];
         self.matvec_bias(
@@ -1373,7 +1624,17 @@ impl OlmoeModel {
 
     /// MoE de gpt-oss: router con sesgo, top-k renormalizado y activación
     /// recortada `(up + 1) * gate * sigmoid(alpha * gate)`.
-    fn moe_forward_gptoss(
+    fn moe_forward_gptoss(&self, layer: usize, x: &[f32], gp: &GptOssParams) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let result = self.moe_forward_gptoss_inner(layer, x, gp);
+        if profile_enabled() {
+            self.profile_moe_ns
+                .set(self.profile_moe_ns.get() + started.elapsed().as_nanos() as u64);
+        }
+        result
+    }
+
+    fn moe_forward_gptoss_inner(
         &self,
         layer: usize,
         x: &[f32],
@@ -1526,6 +1787,13 @@ impl OlmoeModel {
                 "tensor '{}': experto {expert} fuera de rango",
                 t.name
             )));
+        }
+        if let Some(layer) = name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            self.touch_expert(layer, expert);
         }
         let mut out = vec![0.0f32; rows_per_expert];
         self.matvec_slice(name, start, rows_per_expert, cols, x, &mut out)?;
@@ -1795,6 +2063,48 @@ pub fn peak_rss_bytes() -> u64 {
 mod tests {
     use super::*;
 
+    fn slab(bytes: usize) -> Vec<(usize, usize, usize)> {
+        vec![(0, 0, bytes)]
+    }
+
+    #[test]
+    fn expert_cache_is_bounded_and_evicts_lru() {
+        // Presupuesto para dos expertos de 10 bytes.
+        let mut cache = ExpertCache::new(20);
+        assert!(cache.touch((0, 0), slab(10)).is_empty());
+        assert!(cache.touch((0, 1), slab(10)).is_empty());
+        assert_eq!(cache.bytes, 20);
+        // Repetir el primero lo hace MRU: al entrar el tercero se va el (0, 1).
+        assert!(cache.touch((0, 0), slab(10)).is_empty());
+        let evicted = cache.touch((0, 2), slab(10));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0], slab(10));
+        assert!(cache.is_resident((0, 0)));
+        assert!(cache.is_resident((0, 2)));
+        assert!(!cache.is_resident((0, 1)));
+        assert!(cache.bytes <= 20);
+    }
+
+    #[test]
+    fn expert_cache_disabled_never_evicts() {
+        let mut cache = ExpertCache::new(0);
+        assert!(!cache.enabled());
+        for e in 0..8 {
+            assert!(cache.touch((0, e), slab(10)).is_empty());
+        }
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn expert_cache_never_evicts_the_requested_expert() {
+        // Presupuesto menor que un solo experto: no puede quedar vacío ni
+        // desalojar el que se acaba de pedir.
+        let mut cache = ExpertCache::new(5);
+        assert!(cache.touch((0, 0), slab(10)).is_empty());
+        assert!(cache.is_resident((0, 0)));
+        assert!(cache.bytes > cache.budget);
+    }
+
     #[test]
     fn softmax_sums_one() {
         let mut v = [1.0, 2.0, 3.0, -1.0];
@@ -1860,7 +2170,11 @@ mod tests {
         let q = vec![0.0f32; heads * hd];
         let out = attention_heads(&q, &cache, 0, 0, heads, kv_heads, hd);
         for head in 0..heads {
-            let expected = if head / (heads / kv_heads) == 0 { 1.0 } else { 2.0 };
+            let expected = if head / (heads / kv_heads) == 0 {
+                1.0
+            } else {
+                2.0
+            };
             for d in 0..hd {
                 assert!(
                     (out[head * hd + d] - expected).abs() < 1e-6,

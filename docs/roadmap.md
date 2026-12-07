@@ -87,14 +87,10 @@ Where the bytes can go without changing the maths of attention:
 | `output.weight` | 0.615 GB (Q8_0) | Q4_K / Q5_0 | ~0.3 GB |
 | Attention / KV | 0.40 GB | Q4 on the projections, KV as today | ~0.2 GB |
 
-**Risk:** top-2 experts *changes the model*, not only the speed. Every byte cut
-must pass the same gate as F3.1 (perplexity within 1 % of the full top-4 Q4_K_S
-reference and top-1 stable); a cut that wins speed and loses quality is
-rejected, not shipped.
-
 **Rejected cuts (not available under the no-quality rule):** top-2 experts,
 experts at Q2/IQ2, `output.weight` at Q4, quantized KV. Each one saves 0.2–0.9
-GB per token and each one changes the output, so it is out.
+GB per token and each one changes the output, so it is out. There is no “within
+1 %” gate any more: the gate is identity.
 
 | ID | Front | Deliverable | Done when |
 |---|---|---|---|
@@ -104,6 +100,35 @@ GB per token and each one changes the output, so it is out.
 | F4.4 | Vulkan backend, honest scope | Keep and finish the Vulkan path for machines with a real GPU; state plainly that on the Vega 8 iGPU it shares the same DDR4 bus and adds no bandwidth | Measured on iGPU (no regression vs CPU) and documented as an accelerator for dGPU hosts, not a RAM fix |
 | F4.5 | NVIDIA / CUDA backend | CUDA kernels for the same quantized blocks, VRAM budget and CPU fallback per layer | gpt-oss-20b runs on a CUDA host with the same output as CPU; install doc and CI job |
 | F4.6 | MoE-specific formats | Import and store MoE-native layouts: per-expert quant, per-expert offsets, mixed quant by tensor role, and the GGUF MoE variants llama.cpp ships | A converter round-trip of a mixed-quant MoE GGUF keeps `verify` OK and parity within gate; documented in the format spec |
+
+## Phase 5 — “UKJ as an architecture container”
+
+**Decision (user, 2026-12-06):** do not trade quality, RAM or speed against each
+other. Instead let **UKJ carry architectures that were designed for this
+budget**, using more subparameters, the `.subs` map and tics, and eventually an
+autonomous architecture-creator agent that proposes new designs without
+depending on any external program.
+
+This is the only route that satisfies all three constraints at once, because the
+limit is architectural: gpt-oss-20b Q4_K_S needs 2.29 GB of weights per token by
+construction. No kernel trick makes that fit in 2 GB; a different architecture
+can.
+
+| ID | Front | Deliverable | Done when |
+|---|---|---|---|
+| F5.1 | Architecture manifest in the header | Declare per layer: width, routing (top-k, shared experts), attention type, quant per role, and the **active bytes per token** implied by the manifest | `inspect` prints the architecture and its computed active-byte budget; a `.ukj` that cannot meet a declared budget is refused |
+| F5.2 | Finer `p_p` where it pays | Per-subtree density that follows the architecture (expert slabs at high `p`, dense tensors at low `p`), with the cost of the index measured | Same payload bytes and same output; `verify` OK; load latency reported per density |
+| F5.3 | `.subs` v2 as an execution map | Subparameter map carries role, routing affinity and load order, so the runtime can prefetch the next expert slab without scanning | Chat and serve run from `.subs` alone, no full scan; measured reduction in prefill and load time |
+| F5.4 | Tics as architecture control | Tics that steer routing and budget: cap active experts, freeze a subtree, switch layer groups on and off under a RAM budget | Operators act per subparameter subtree, are reversible, and never change stored weights |
+| F5.5 | Architecture schema + validator | A machine-readable schema (JSON) for a UKJ architecture, a validator, and a quality gate (perplexity, top-1, task suite) that any generator must pass | A candidate manifest validates, converts, runs, and is accepted or rejected by the gate with numbers |
+| F5.6 | Candidate architecture benchmark | Script that takes a manifest plus weights, builds a `.ukj`, and reports tok/s, RSS, active bytes and quality in one table | One command compares candidates on the same corpus and hardware |
+
+**Honest position on the creator agent:** generating a *format* is engineering;
+generating an *architecture that beats gpt-oss-20b at equal quality* is
+research. The realistic first win is distillation or routing changes that keep
+quality on a defined task suite while cutting active bytes to ~1.2–1.5 GB, which
+is what makes 8 tok/s at ≤2 GB physically possible. F5.5–F5.6 exist so that any
+proposal, human or agent, is measured instead of believed.
 
 ## Order
 
@@ -115,9 +140,13 @@ GB per token and each one changes the output, so it is out.
 4. **F3.5–F3.7** after F3.2, because the GUI and the editor must not ship on top
    of a 1 tok/s engine.
 5. **F3.8** as a short research spike now, before promising the 64B figure.
-6. **F4.1–F4.3** after Phase 3 closes: budget, fewer bytes, extreme mmap. This is
-   the only route to 8 tok/s at ≤2 GB; the expert-cache route is closed.
-7. **F4.4–F4.6** after the 2 GB target holds on this laptop: other hardware and
+6. **F4.1–F4.3** after Phase 3 closes: budget, lossless optimization, extreme mmap.
+   These measure the real ceiling; they do not promise 8 tok/s at 2 GB.
+7. **F5.1–F5.4** as soon as F4.1 exists: the container must be able to describe
+   the architecture that the budget needs, before anyone writes a generator.
+8. **F5.5–F5.6** before any architecture-creator agent: a schema, a validator and
+   a benchmark, so proposals are measured and never believed.
+9. **F4.4–F4.6** after the 2 GB target holds on this laptop: other hardware and
    MoE-native formats, so a user with an NVIDIA card does not need this laptop's
    constraints.
 

@@ -72,5 +72,7 @@ subparameters, routes/worlds, operators and `p_p` quantization.
    Cabrita at **~6 tok/s** with **5.2 GB** RSS on the same GGUF (4.2 tok/s with 1.16 GB). Done:
    quantized SIMD kernels (float and integer dots), bounded expert cache, batched
    prefill (F3.3), the parity harness and the multi-world converter (F3.4). Next:
-   Phase 4 — ≤2 GB RSS at 8 tok/s (fewer bytes per token, `--ram-budget`) and other
-   hardware — plus the product layer.
+   Phase 4 — byte budget (`--ram-budget`, counting page cache, not only RSS),
+   lossless optimization and extreme mmap — then Phase 5, where UKJ carries
+   architectures designed for the budget, plus other hardware and the product
+   layer. Quality is a hard limit: no cut that changes the model ships for speed.

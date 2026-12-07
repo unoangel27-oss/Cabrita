@@ -1214,3 +1214,42 @@ fn continued_group_split_across_parts_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// El prefill por lotes debe producir los mismos logits que el camino token a
+/// token, incluso arrancando con un KV cache ya poblado.
+#[test]
+fn batched_prefill_matches_sequential() {
+    use cabrita::model::{KvCache, OlmoeModel};
+
+    let path = fixture("tiny-olmoe-continue.ukj");
+    let cfg = OlmoeModel::open(&path).unwrap().config().clone();
+    let mut batched = OlmoeModel::open(&path).unwrap();
+    let mut sequential = OlmoeModel::open(&path).unwrap();
+    let mut cache_batched = KvCache::new(cfg.layers, cfg.kv_heads, cfg.head_dim, 32);
+    let mut cache_sequential = KvCache::new(cfg.layers, cfg.kv_heads, cfg.head_dim, 32);
+
+    // Calienta ambos cachés por el camino de referencia.
+    let warm: Vec<u32> = vec![1, 2, 3];
+    batched
+        .forward_tokens_sequential(&warm, &mut cache_batched)
+        .unwrap();
+    sequential
+        .forward_tokens_sequential(&warm, &mut cache_sequential)
+        .unwrap();
+
+    let prompt: Vec<u32> = vec![4, 5, 6, 7, 8, 9];
+    let a = batched.prefill_batch(&prompt, &mut cache_batched).unwrap();
+    let b = sequential
+        .forward_tokens_sequential(&prompt, &mut cache_sequential)
+        .unwrap();
+
+    assert_eq!(cache_batched.len, cache_sequential.len);
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(
+            x.to_bits(),
+            y.to_bits(),
+            "logit {i}: lotes {x} vs secuencial {y}"
+        );
+    }
+}

@@ -68,9 +68,11 @@ channel.
 
 Measured on this machine (CPU, `p8_p`): **5.95–6.03 tok/s** decode with
 **5.2 GB** peak RSS (4.17 tok/s streaming with 1.16 GB) after the quantized
-AVX2 GEMV kernels and the bounded LRU expert cache; prefill is still sequential
-(no batching), **~11 s** for a 71-token harmony prompt. Perplexity matches
-llama.cpp within 0.04 % when both score the same window (`--skip-first ctx/2`).
+AVX2 GEMV kernels and the bounded LRU expert cache. **Batched prefill** (GEMM,
+experts grouped by layer, MXFP4 decoded once per row) cuts a 65-token prompt
+from **15.4–16.3 s to 5.4–6.4 s** (5.4 s at 3.23 GB with a 2 GB cache) with
+identical top-5 tokens and logits. Perplexity matches llama.cpp within 0.04 %
+when both score the same window (`--skip-first ctx/2`).
 
 Limits: the model declares a 131072-token context but only 512 tokens were
 exercised; Vulkan rejects the GGUF types gpt-oss uses (Q5_0, Q5_1, Q8_0, Q4_K,

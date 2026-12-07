@@ -102,6 +102,73 @@ pub fn matvec_avx2(
     Ok(())
 }
 
+/// `out[t*rows + r] = dot(weights[r], x[t])` para `t` en `0..n_tokens`.
+///
+/// Es el mismo dot que `matvec_avx2`, pero recorre la matriz de pesos una sola
+/// vez y la multiplica por todos los vectores de activación (prefill por
+/// lotes). La cuantización de la activación se hace una vez por token, así que
+/// cada elemento se calcula exactamente igual que en la ruta token a token.
+#[cfg(target_arch = "x86_64")]
+pub fn matmul_avx2(
+    qt: QuantType,
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n_tokens: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let row_bytes = qt.row_bytes(cols)?;
+    if weights.len() != rows * row_bytes {
+        return Err(Error::new("gemm: tamaño de pesos inesperado"));
+    }
+    if x.len() != n_tokens * cols || out.len() != n_tokens * rows {
+        return Err(Error::new("gemm: dimensiones de entrada/salida inválidas"));
+    }
+    let integer = matches!(
+        qt,
+        QuantType::Q4K | QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0
+    );
+    if qt == QuantType::MXFP4 && cols % 32 == 0 {
+        return matmul_mxfp4_avx2(weights, rows, cols, x, n_tokens, out);
+    }
+    let q8: Vec<Vec<Q8x32>> = if integer {
+        (0..n_tokens)
+            .map(|t| quantize_activation(&x[t * cols..(t + 1) * cols]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Se calcula por filas (los pesos se leen una vez) en un buffer
+    // transpuesto y se vuelca al layout por token: escribir directamente
+    // `out[t*rows + r]` desde varios hilos exigiría punteros crudos.
+    let mut tmp = vec![0.0f32; rows * n_tokens];
+    tmp.par_chunks_mut(n_tokens)
+        .enumerate()
+        .for_each(|(r, dst)| {
+            let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+            for t in 0..n_tokens {
+                // SAFETY: `available()` comprobó AVX2+FMA+F16C y las longitudes se
+                // validaron arriba; cada carga va dentro de los límites de la fila.
+                dst[t] = unsafe {
+                    dot_row(
+                        qt,
+                        row,
+                        &x[t * cols..(t + 1) * cols],
+                        cols,
+                        q8.get(t).map(|v| v.as_slice()),
+                    )
+                };
+            }
+        });
+    for t in 0..n_tokens {
+        for r in 0..rows {
+            out[t * rows + r] = tmp[r * n_tokens + t];
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -445,6 +512,109 @@ unsafe fn dot_mxfp4(row: &[u8], x: &[f32], cols: usize) -> f32 {
     s
 }
 
+/// Decodifica una fila MXFP4 completa a sus valores E2M1 sin escala. El factor
+/// `d` de cada bloque se aplica luego, igual que en `dot_mxfp4`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn decode_mxfp4_row(row: &[u8], cols: usize, dec: &mut [f32]) {
+    let blocks = cols / 32;
+    let qs = row.as_ptr();
+    let dp = dec.as_mut_ptr();
+    for b in 0..blocks {
+        let q = qs.add(b * 17 + 1);
+        let mut j = 0;
+        while j < 16 {
+            let bytes = _mm_loadl_epi64(q.add(j) as *const __m128i);
+            let lo = _mm256_cvtepu8_epi32(_mm_and_si128(bytes, _mm_set1_epi8(0x0f)));
+            let hi =
+                _mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(bytes, 4), _mm_set1_epi8(0x0f)));
+            _mm256_storeu_ps(dp.add(b * 32 + j), mxfp4_values(lo));
+            _mm256_storeu_ps(dp.add(b * 32 + 16 + j), mxfp4_values(hi));
+            j += 8;
+        }
+    }
+}
+
+/// Una fila MXFP4 multiplicada por todos los tokens del lote.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn matmul_mxfp4_row(
+    row: &[u8],
+    cols: usize,
+    x: &[f32],
+    n_tokens: usize,
+    dec: &mut [f32],
+    dst: &mut [f32],
+) {
+    decode_mxfp4_row(row, cols, dec);
+    let blocks = cols / 32;
+    let mut t0 = 0;
+    while t0 < n_tokens {
+        let c = (n_tokens - t0).min(8);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for b in 0..blocks {
+            let d = quant::e8m0_to_f32(*row.get_unchecked(b * 17));
+            let base = b * 32;
+            for (k, acc_k) in acc.iter_mut().enumerate().take(c) {
+                let xp = x.as_ptr().add((t0 + k) * cols + base);
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                let mut j = 0;
+                while j < 16 {
+                    s0 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(dec.as_ptr().add(base + j)),
+                        _mm256_loadu_ps(xp.add(j)),
+                        s0,
+                    );
+                    s1 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(dec.as_ptr().add(base + 16 + j)),
+                        _mm256_loadu_ps(xp.add(16 + j)),
+                        s1,
+                    );
+                    j += 8;
+                }
+                *acc_k = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(s0, s1), *acc_k);
+            }
+        }
+        for k in 0..c {
+            dst[t0 + k] = hsum(acc[k]);
+        }
+        t0 += c;
+    }
+}
+
+/// GEMM MXFP4: decodifica cada fila una sola vez y la multiplica por todos los
+/// tokens del lote. Conserva el orden de acumulación de `dot_mxfp4`, así que el
+/// resultado es bit a bit el del camino token a token.
+#[cfg(target_arch = "x86_64")]
+fn matmul_mxfp4_avx2(
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n_tokens: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let blocks = cols / 32;
+    let row_bytes = blocks * 17;
+    let mut tmp = vec![0.0f32; rows * n_tokens];
+    tmp.par_chunks_mut(n_tokens).enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |dec, (r, dst)| {
+            let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+            // SAFETY: `matmul_avx2` solo se llama tras comprobar `available()`;
+            // `cols` es múltiplo de 32 y las longitudes se validaron arriba.
+            unsafe { matmul_mxfp4_row(row, cols, x, n_tokens, dec, dst) };
+        },
+    );
+    for t in 0..n_tokens {
+        for r in 0..rows {
+            out[t * rows + r] = tmp[r * n_tokens + t];
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
@@ -573,6 +743,56 @@ mod tests {
             worst = worst.max(err);
         }
         assert!(worst < 0.01, "error relativo máximo {worst}");
+    }
+
+    /// El prefill por lotes debe dar exactamente lo mismo que llamar a
+    /// `matvec_avx2` una vez por token: es el mismo dot y la misma
+    /// cuantización de activación.
+    #[test]
+    fn matmul_matches_per_token_matvec() {
+        if !available() {
+            return;
+        }
+        let mut state = 0x5eed_1234_9876_abcd_u64;
+        for qt in [
+            QuantType::Q4K,
+            QuantType::Q5_0,
+            QuantType::Q5_1,
+            QuantType::Q8_0,
+            QuantType::MXFP4,
+            QuantType::F32,
+            QuantType::F16,
+        ] {
+            for (rows, cols, n) in [(3usize, 64usize, 5usize), (5, 96, 7)] {
+                let weights = build_rows(qt, rows, cols, &mut state);
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|i| {
+                        ((lcg(&mut state) % 200) as f32 - 100.0) / 50.0 + (i % 13) as f32 * 1e-2
+                    })
+                    .collect();
+                let mut batched = vec![0.0f32; n * rows];
+                matmul_avx2(qt, &weights, rows, cols, &x, n, &mut batched).unwrap();
+                let mut single = vec![0.0f32; n * rows];
+                for t in 0..n {
+                    matvec_avx2(
+                        qt,
+                        &weights,
+                        rows,
+                        cols,
+                        &x[t * cols..(t + 1) * cols],
+                        &mut single[t * rows..(t + 1) * rows],
+                    )
+                    .unwrap();
+                }
+                for i in 0..n * rows {
+                    assert_eq!(
+                        batched[i].to_bits(),
+                        single[i].to_bits(),
+                        "{qt:?} rows={rows} cols={cols} n={n} índice {i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

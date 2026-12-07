@@ -147,7 +147,42 @@ RSS 5,20 GB de 6). El token activo mueve ~2,29 GB (1,27 GB de expertos MXFP4,
 el límite está en las faltas de página de los expertos (4 GB de caché no cubren
 los ~20 GB de expertos). Para 10–12 tok/s hacen falta 23–27 GB/s sostenidos:
 haría falta precargar expertos de la capa siguiente mientras se calcula la
-actual, o más RAM. El prefill (F3.3) es independiente y sigue pendiente.
+actual, o más RAM.
+
+### 4b. Prefill por lotes (F3.3)
+
+El prefill ya no llama a `forward_token` una vez por token: con gpt-oss procesa
+el prompt **capa a capa** (`prefill_batch`). Tres cambios explican la mejora:
+
+- **GEMM cuantizado** (`gemv::matmul_avx2` / `quant::matmul_tokens`): cada fila
+  de pesos se lee una sola vez y se multiplica por todos los tokens del lote.
+  La activación se cuantiza una vez por token y se reutiliza en cada fila.
+- **Expertos agrupados**: el router decide el top-4 de todos los tokens y cada
+  experto se lee una vez por capa y se aplica a los tokens que lo eligieron.
+  Con 65 tokens y top-4 sobre 32 expertos, cada experto se usa ~8 veces.
+- **MXFP4 decodificado una vez por fila** (`matmul_mxfp4_avx2`): los valores
+  E2M1 se decodifican a `f32` una vez y se multiplican por el lote, en lugar de
+  repetir la decodificación por token. El orden de acumulación es el mismo que
+  `dot_mxfp4`, así que el resultado sigue siendo bit a bit idéntico.
+- Solo se proyectan los **logits del último token** (los intermedios no se usan
+  para generar), en lugar de calcular y descartar 65 proyecciones de salida.
+
+Medición en ocioso, `ctx 512`, prompt de 65 tokens, 8 hilos:
+
+| configuración | prefill | TTFT | decode | RSS |
+| --- | --- | --- | --- | --- |
+| secuencial (`CABRITA_NO_BATCH_PREFILL=1`) | 15,4–16,3 s | 15,4–16,3 s | 4,67 tok/s | 5,20 GB |
+| **por lotes (GEMM)** | **5,4–6,4 s** | **5,4–6,4 s** | 4,3–4,6 tok/s | 5,21 GB |
+| por lotes, caché 2 GB | 5,4 s | 5,4 s | 4,42 tok/s | 3,23 GB |
+
+La meta de F3.3 (<15 s) se cumple con margen; el objetivo ideal de 5 s queda a
+un paso. El decode no cambia de camino, así que su diferencia es ruido de
+medición. Paridad comprobada con el mismo prompt:
+
+- 66 posiciones con **top-5 idéntico** y **Δlogit = 0,0** entre lote y
+  secuencial (`cabrita parity --ids … --max-tokens 0`).
+- Perplejidad **8,6343** con `--skip-first 256`, sin cambio.
+- `CABRITA_NO_BATCH_PREFILL=1` fuerza el camino token a token para comparar.
 
 ## 5. Cómo repetir
 
@@ -174,6 +209,9 @@ benchmarks/parity/compare_parity.py --ids-file /tmp/ids.json --probes 12
 # 4. rendimiento
 RAYON_NUM_THREADS=8 ./rust/target/release/cabrita bench \
     out/gpt-oss-20b-p8_p.ukj --tokens 48 --ctx 512 --expert-cache-mb 4096
+# comparar prefill por lotes contra el camino token a token
+CABRITA_NO_BATCH_PREFILL=1 RAYON_NUM_THREADS=8 ./rust/target/release/cabrita bench \
+    out/gpt-oss-20b-p8_p.ukj --tokens 8 --ctx 512 --expert-cache-mb 4096
 RAYON_NUM_THREADS=8 cargo run --release --manifest-path rust/Cargo.toml \
     --example gemv_bench -- MXFP4 2880 2880 20
 ```

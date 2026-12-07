@@ -396,6 +396,52 @@ pub(crate) fn dequant_and_dot(qt: QuantType, row: &[u8], x: &[f32], cols: usize)
     Ok(acc)
 }
 
+/// `out[t*rows + r] = dot(weights[row], x[t])` para varios tokens.
+///
+/// En máquinas con AVX2 se usa el GEMM de `gemv`, que lee cada fila de pesos
+/// una sola vez. La ruta escalar cae a un `matvec` por token.
+pub fn matmul_tokens(
+    qt: QuantType,
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n_tokens: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let row_bytes = qt.row_bytes(cols)?;
+    if weights.len() != rows * row_bytes {
+        return Err(Error::new(format!(
+            "pesos de {} bytes no coinciden con {rows}x{cols} ({})",
+            weights.len(),
+            rows * row_bytes
+        )));
+    }
+    if x.len() != n_tokens * cols || out.len() != n_tokens * rows {
+        return Err(Error::new(
+            "matmul_tokens: dimensiones de entrada/salida inválidas",
+        ));
+    }
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::gemv::available() && !matches!(qt, QuantType::Q2K | QuantType::Q3K | QuantType::Q6K) {
+        return crate::gemv::matmul_avx2(qt, weights, rows, cols, x, n_tokens, out);
+    }
+    for t in 0..n_tokens {
+        matvec(
+            qt,
+            weights,
+            rows,
+            cols,
+            &x[t * cols..(t + 1) * cols],
+            &mut out[t * rows..(t + 1) * rows],
+        )?;
+    }
+    Ok(())
+}
+
 /// `out[row] = dot(weights[row], x)` con `rows` filas de `cols` elementos.
 pub fn matvec(
     qt: QuantType,

@@ -118,6 +118,13 @@ fn profile_enabled() -> bool {
     *PROFILE.get_or_init(|| std::env::var("CABRITA_PROFILE").is_ok())
 }
 
+/// `true` si el prefill procesa el prompt por lotes (GEMM). `CABRITA_NO_BATCH_PREFILL=1`
+/// vuelve al camino token a token para comparar o depurar.
+fn batch_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CABRITA_NO_BATCH_PREFILL").is_err())
+}
+
 fn stream_layers() -> bool {
     static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STREAM.get_or_init(|| std::env::var("CABRITA_NO_STREAM").is_err())
@@ -1378,6 +1385,127 @@ impl OlmoeModel {
         result
     }
 
+    /// GEMM cuantizado: `out[t*rows + r] = dot(W[r], X[t])`.
+    fn matmul(&self, name: &str, x: &[f32], n_tokens: usize, out: &mut [f32]) -> Result<()> {
+        let t = self.tensor_info(name)?;
+        if x.len() != n_tokens * t.cols || out.len() != n_tokens * t.rows {
+            return Err(Error::new(format!(
+                "'{name}': entrada/salida de {} y {} valores; se esperaban {}x{}",
+                x.len(),
+                out.len(),
+                n_tokens,
+                t.cols
+            )));
+        }
+        let bytes = self.tensor_bytes(name)?;
+        let started = Instant::now();
+        let result = if let Some(gpu) = self.vulkan.borrow_mut().as_mut() {
+            let mut result = Ok(());
+            for tok in 0..n_tokens {
+                if let Err(e) = gpu.matvec(
+                    name,
+                    t.qt,
+                    bytes,
+                    0,
+                    t.rows,
+                    t.cols,
+                    &x[tok * t.cols..(tok + 1) * t.cols],
+                    &mut out[tok * t.rows..(tok + 1) * t.rows],
+                ) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            result
+        } else {
+            quant::matmul_tokens(t.qt, bytes, t.rows, t.cols, x, n_tokens, out)
+        };
+        self.profile_add(name, started);
+        result
+    }
+
+    /// GEMM con sesgo opcional compartido por todas las filas del lote.
+    fn matmul_bias(
+        &self,
+        name: &str,
+        bias: Option<&str>,
+        x: &[f32],
+        n_tokens: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        self.matmul(name, x, n_tokens, out)?;
+        if let Some(bias) = bias {
+            let b = self.norm_weight(bias)?;
+            if out.len() != n_tokens * b.len() {
+                return Err(Error::new(format!(
+                    "'{bias}': {} valores de sesgo para {} salidas",
+                    b.len(),
+                    out.len()
+                )));
+            }
+            for tok in 0..n_tokens {
+                for (o, &bv) in out[tok * b.len()..(tok + 1) * b.len()].iter_mut().zip(&b) {
+                    *o += bv;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// GEMM sobre un rango de bytes del tensor (los expertos de una capa).
+    fn matmul_slice(
+        &self,
+        name: &str,
+        byte_offset: usize,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        n_tokens: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let t = self.tensor_info(name)?;
+        let row_bytes = t.row_bytes()?;
+        let len = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::new("matmul_slice: tamaño desbordado"))?;
+        if byte_offset + len > t.nbytes as usize {
+            return Err(Error::new(format!(
+                "tensor '{name}': rango {byte_offset}..{} fuera de {} bytes",
+                byte_offset + len,
+                t.nbytes
+            )));
+        }
+        if x.len() != n_tokens * cols || out.len() != n_tokens * rows {
+            return Err(Error::new("matmul_slice: dimensiones inválidas"));
+        }
+        let bytes = self.tensor_bytes(name)?;
+        let slice = &bytes[byte_offset..byte_offset + len];
+        let started = Instant::now();
+        let result = if let Some(gpu) = self.vulkan.borrow_mut().as_mut() {
+            let mut result = Ok(());
+            for tok in 0..n_tokens {
+                if let Err(e) = gpu.matvec(
+                    name,
+                    t.qt,
+                    slice,
+                    0,
+                    rows,
+                    cols,
+                    &x[tok * cols..(tok + 1) * cols],
+                    &mut out[tok * rows..(tok + 1) * rows],
+                ) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            result
+        } else {
+            quant::matmul_tokens(t.qt, slice, rows, cols, x, n_tokens, out)
+        };
+        self.profile_add(name, started);
+        result
+    }
+
     fn embedding(&self, token: u32) -> Result<Vec<f32>> {
         let t = self.tensor_info("token_embd.weight")?;
         if token as usize >= t.rows {
@@ -1395,7 +1523,33 @@ impl OlmoeModel {
     }
 
     /// Prefill: procesa todos los tokens y devuelve los logits del último.
+    ///
+    /// Con gpt-oss y más de un token se usa el camino por lotes (GEMM): las
+    /// proyecciones y los expertos se calculan para todo el prompt a la vez.
+    /// `CABRITA_NO_BATCH_PREFILL=1` fuerza el camino token a token.
     pub fn forward_tokens(&mut self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(Error::new("no hay tokens que procesar"));
+        }
+        if cache.len + tokens.len() > cache.capacity {
+            return Err(Error::new(format!(
+                "contexto lleno ({} tokens); usa --ctx para ampliarlo",
+                cache.capacity
+            )));
+        }
+        // El camino por lotes se usa con gpt-oss; OLMoE sigue token a token.
+        if tokens.len() > 1 && self.gptoss.is_some() && batch_prefill_enabled() {
+            return self.prefill_batch(tokens, cache);
+        }
+        self.forward_tokens_sequential(tokens, cache)
+    }
+
+    /// Camino de referencia: un `forward_token` por token.
+    pub fn forward_tokens_sequential(
+        &mut self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+    ) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             return Err(Error::new("no hay tokens que procesar"));
         }
@@ -1409,6 +1563,47 @@ impl OlmoeModel {
         for &token in tokens {
             logits = self.forward_token(token, cache)?;
         }
+        Ok(logits)
+    }
+
+    /// Prefill por lotes: capa a capa con todos los tokens del prompt.
+    ///
+    /// Solo se proyectan los logits del último token (los intermedios no se
+    /// usan en generación), y cada experto se lee una vez por capa y se
+    /// multiplica por todos los tokens que lo eligieron.
+    pub fn prefill_batch(&self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(Error::new("no hay tokens que procesar"));
+        }
+        if cache.len + tokens.len() > cache.capacity {
+            return Err(Error::new(format!(
+                "contexto lleno ({} tokens); usa --ctx para ampliarlo",
+                cache.capacity
+            )));
+        }
+        let n = tokens.len();
+        let hidden = self.cfg.hidden;
+        let start_pos = cache.len;
+        let mut h = vec![0.0f32; n * hidden];
+        for (t, &token) in tokens.iter().enumerate() {
+            let e = self.embedding(token)?;
+            h[t * hidden..(t + 1) * hidden].copy_from_slice(&e);
+        }
+        // Un tick por token: mantiene la semántica temporal de TICS.
+        for _ in 0..n {
+            self.tick_tics();
+        }
+        for layer in 0..self.cfg.layers {
+            self.layer_forward_batch(layer, &mut h, start_pos, n, cache)?;
+            if self.gptoss.is_some() && stream_layers() && !self.expert_cache.borrow().enabled() {
+                self.madvise_layer_experts(layer, MADV_DONTNEED);
+            }
+        }
+        let last = &h[(n - 1) * hidden..n * hidden];
+        let hn = self.rmsnorm(last, "output_norm.weight")?;
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        self.matvec("output.weight", &hn, &mut logits)?;
+        cache.len += n;
         Ok(logits)
     }
 
@@ -1591,6 +1786,226 @@ impl OlmoeModel {
         Ok(out)
     }
 
+    /// Bloque por lotes: dispatch por arquitectura.
+    fn layer_forward_batch(
+        &self,
+        layer: usize,
+        h: &mut [f32],
+        start_pos: usize,
+        n: usize,
+        cache: &mut KvCache,
+    ) -> Result<()> {
+        if let Some(gp) = self.gptoss.as_ref() {
+            self.layer_forward_batch_gptoss(layer, h, start_pos, n, cache, gp)
+        } else {
+            self.layer_forward_batch_olmoe(layer, h, start_pos, n, cache)
+        }
+    }
+
+    fn layer_forward_batch_gptoss(
+        &self,
+        layer: usize,
+        h: &mut [f32],
+        start_pos: usize,
+        n: usize,
+        cache: &mut KvCache,
+        gp: &GptOssParams,
+    ) -> Result<()> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let hidden = self.cfg.hidden;
+        let hd = self.cfg.head_dim;
+        let heads = self.cfg.heads;
+        let kv_heads = self.cfg.kv_heads;
+        let q_dim = heads * hd;
+        let kv_dim = kv_heads * hd;
+
+        let w = self.norm_weight(&p("attn_norm.weight"))?;
+        let mut hn = h.to_vec();
+        for t in 0..n {
+            rmsnorm_inplace(&mut hn[t * hidden..(t + 1) * hidden], &w, self.cfg.eps);
+        }
+        let mut q = vec![0.0f32; n * q_dim];
+        let mut k = vec![0.0f32; n * kv_dim];
+        let mut v = vec![0.0f32; n * kv_dim];
+        self.matmul_bias(&p("attn_q.weight"), Some(&p("attn_q.bias")), &hn, n, &mut q)?;
+        self.matmul_bias(&p("attn_k.weight"), Some(&p("attn_k.bias")), &hn, n, &mut k)?;
+        self.matmul_bias(&p("attn_v.weight"), Some(&p("attn_v.bias")), &hn, n, &mut v)?;
+
+        for t in 0..n {
+            let pos = start_pos + t;
+            apply_rope_factor(
+                &mut q[t * q_dim..(t + 1) * q_dim],
+                pos,
+                heads,
+                &self.cfg,
+                gp.rope_attn_factor,
+            );
+            apply_rope_factor(
+                &mut k[t * kv_dim..(t + 1) * kv_dim],
+                pos,
+                kv_heads,
+                &self.cfg,
+                gp.rope_attn_factor,
+            );
+            cache.append(
+                layer,
+                &k[t * kv_dim..(t + 1) * kv_dim],
+                &v[t * kv_dim..(t + 1) * kv_dim],
+                pos,
+            );
+        }
+
+        let sinks = self.norm_weight(&p("attn_sinks.weight"))?;
+        if sinks.len() != heads {
+            return Err(Error::new(format!(
+                "capa {layer}: attn_sinks tiene {} valores; se esperaban {heads}",
+                sinks.len()
+            )));
+        }
+        let window = if layer % 2 == 0 && gp.sliding_window > 0 {
+            Some(gp.sliding_window)
+        } else {
+            None
+        };
+        let core_start = Instant::now();
+        let mut attn = vec![0.0f32; n * q_dim];
+        for t in 0..n {
+            let a = attention_heads_sinks(
+                &q[t * q_dim..(t + 1) * q_dim],
+                cache,
+                layer,
+                start_pos + t,
+                heads,
+                kv_heads,
+                hd,
+                &sinks,
+                window,
+            );
+            attn[t * q_dim..(t + 1) * q_dim].copy_from_slice(&a);
+        }
+        if profile_enabled() {
+            self.profile_core_ns
+                .set(self.profile_core_ns.get() + core_start.elapsed().as_nanos() as u64);
+        }
+
+        let mut ao = vec![0.0f32; n * hidden];
+        self.matmul_bias(
+            &p("attn_output.weight"),
+            Some(&p("attn_output.bias")),
+            &attn,
+            n,
+            &mut ao,
+        )?;
+        for i in 0..n * hidden {
+            h[i] += ao[i];
+        }
+
+        let w2 = self.norm_weight(&p("post_attention_norm.weight"))?;
+        let mut hn2 = h.to_vec();
+        for t in 0..n {
+            rmsnorm_inplace(&mut hn2[t * hidden..(t + 1) * hidden], &w2, self.cfg.eps);
+        }
+        let moe = self.moe_forward_gptoss_batch(layer, &hn2, n, gp)?;
+        for i in 0..n * hidden {
+            h[i] += moe[i];
+        }
+        Ok(())
+    }
+
+    fn layer_forward_batch_olmoe(
+        &self,
+        layer: usize,
+        h: &mut [f32],
+        start_pos: usize,
+        n: usize,
+        cache: &mut KvCache,
+    ) -> Result<()> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let hidden = self.cfg.hidden;
+        let hd = self.cfg.head_dim;
+        let heads = self.cfg.heads;
+        let kv_heads = self.cfg.kv_heads;
+        let kv_dim = kv_heads * hd;
+
+        let w = self.norm_weight(&p("attn_norm.weight"))?;
+        let mut hn = h.to_vec();
+        for t in 0..n {
+            rmsnorm_inplace(&mut hn[t * hidden..(t + 1) * hidden], &w, self.cfg.eps);
+        }
+        let mut q = vec![0.0f32; n * hidden];
+        let mut k = vec![0.0f32; n * kv_dim];
+        let mut v = vec![0.0f32; n * kv_dim];
+        self.matmul(&p("attn_q.weight"), &hn, n, &mut q)?;
+        self.matmul(&p("attn_k.weight"), &hn, n, &mut k)?;
+        self.matmul(&p("attn_v.weight"), &hn, n, &mut v)?;
+
+        let qn = self.norm_weight(&p("attn_q_norm.weight"))?;
+        let kn = self.norm_weight(&p("attn_k_norm.weight"))?;
+        if qn.len() != hidden || kn.len() != kv_dim {
+            return Err(Error::new(format!(
+                "capa {layer}: normas q/k incompatibles con GQA ({} y {} vs {} y {})",
+                qn.len(),
+                kn.len(),
+                hidden,
+                kv_dim
+            )));
+        }
+        for t in 0..n {
+            let pos = start_pos + t;
+            rmsnorm_inplace(&mut q[t * hidden..(t + 1) * hidden], &qn, self.cfg.eps);
+            rmsnorm_inplace(&mut k[t * kv_dim..(t + 1) * kv_dim], &kn, self.cfg.eps);
+            apply_rope(&mut q[t * hidden..(t + 1) * hidden], pos, heads, &self.cfg);
+            apply_rope(
+                &mut k[t * kv_dim..(t + 1) * kv_dim],
+                pos,
+                kv_heads,
+                &self.cfg,
+            );
+            cache.append(
+                layer,
+                &k[t * kv_dim..(t + 1) * kv_dim],
+                &v[t * kv_dim..(t + 1) * kv_dim],
+                pos,
+            );
+        }
+
+        let core_start = Instant::now();
+        let mut attn = vec![0.0f32; n * hidden];
+        for t in 0..n {
+            let a = attention_heads(
+                &q[t * hidden..(t + 1) * hidden],
+                cache,
+                layer,
+                start_pos + t,
+                heads,
+                kv_heads,
+                hd,
+            );
+            attn[t * hidden..(t + 1) * hidden].copy_from_slice(&a);
+        }
+        if profile_enabled() {
+            self.profile_core_ns
+                .set(self.profile_core_ns.get() + core_start.elapsed().as_nanos() as u64);
+        }
+
+        let mut ao = vec![0.0f32; n * hidden];
+        self.matmul(&p("attn_output.weight"), &attn, n, &mut ao)?;
+        for i in 0..n * hidden {
+            h[i] += ao[i];
+        }
+
+        let w2 = self.norm_weight(&p("ffn_norm.weight"))?;
+        let mut hn2 = h.to_vec();
+        for t in 0..n {
+            rmsnorm_inplace(&mut hn2[t * hidden..(t + 1) * hidden], &w2, self.cfg.eps);
+        }
+        let moe = self.moe_forward_batch(layer, &hn2, n)?;
+        for i in 0..n * hidden {
+            h[i] += moe[i];
+        }
+        Ok(())
+    }
+
     /// Matvec más sesgo opcional (gpt-oss usa sesgos en q/k/v/output y router).
     fn matvec_bias(
         &self,
@@ -1770,6 +2185,312 @@ impl OlmoeModel {
                 self.expert_matvec(&p("ffn_down_exps.weight"), expert, hidden, inter, &act)?;
             for i in 0..hidden {
                 out[i] += w * down[i];
+            }
+        }
+        Ok(out)
+    }
+
+    /// MoE de gpt-oss por lotes: el router se calcula de golpe y cada experto
+    /// se multiplica por todos los tokens que lo eligieron.
+    fn moe_forward_gptoss_batch(
+        &self,
+        layer: usize,
+        x: &[f32],
+        n: usize,
+        gp: &GptOssParams,
+    ) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let result = self.moe_forward_gptoss_batch_inner(layer, x, n, gp);
+        if profile_enabled() {
+            self.profile_moe_ns
+                .set(self.profile_moe_ns.get() + started.elapsed().as_nanos() as u64);
+        }
+        result
+    }
+
+    fn moe_forward_gptoss_batch_inner(
+        &self,
+        layer: usize,
+        x: &[f32],
+        n: usize,
+        gp: &GptOssParams,
+    ) -> Result<Vec<f32>> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let hidden = self.cfg.hidden;
+        let inter = self.cfg.intermediate;
+        let experts = self.cfg.experts;
+
+        let mut probs = vec![0.0f32; n * experts];
+        self.matmul_bias(
+            &p("ffn_gate_inp.weight"),
+            Some(&p("ffn_gate_inp.bias")),
+            x,
+            n,
+            &mut probs,
+        )?;
+
+        let mut orders: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut weights: Vec<Vec<f32>> = Vec::with_capacity(n);
+        {
+            let mut usage = self.usage.borrow_mut();
+            for t in 0..n {
+                let row = &mut probs[t * experts..(t + 1) * experts];
+                softmax_inplace(row);
+                let mut order: Vec<usize> = (0..experts).collect();
+                order.sort_by(|&a, &b| {
+                    row[b]
+                        .partial_cmp(&row[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.cmp(&b))
+                });
+                let k = self.cfg.top_k.min(order.len());
+                if let Some(u) = usage.as_mut() {
+                    for &e in &order[..k] {
+                        u[layer][e] += 1;
+                    }
+                }
+                let mut w: Vec<f32> = order[..k].iter().map(|&e| row[e]).collect();
+                let sum: f32 = w.iter().sum();
+                if sum > 0.0 {
+                    for v in w.iter_mut() {
+                        *v /= sum;
+                    }
+                }
+                orders.push(order[..k].to_vec());
+                weights.push(w);
+            }
+        }
+        let k = self.cfg.top_k.min(experts);
+        self.apply_tics(layer, n * k);
+
+        // Asignaciones por experto: (token, slot dentro del top-k).
+        let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); experts];
+        for t in 0..n {
+            for (slot, &e) in orders[t].iter().enumerate() {
+                groups[e].push((t, slot));
+            }
+        }
+
+        let gate_rb = self.tensor_info(&p("ffn_gate_exps.weight"))?.row_bytes()?;
+        let up_rb = self.tensor_info(&p("ffn_up_exps.weight"))?.row_bytes()?;
+        let down_rb = self.tensor_info(&p("ffn_down_exps.weight"))?.row_bytes()?;
+        // Cada (token, slot) escribe su contribución y se suman al final en
+        // orden de slot: así el resultado es idéntico al camino token a token.
+        let mut contrib = vec![0.0f32; n * k * hidden];
+        for (expert, group) in groups.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let m = group.len();
+            let mut xe = vec![0.0f32; m * hidden];
+            for (row, &(t, _)) in group.iter().enumerate() {
+                xe[row * hidden..(row + 1) * hidden]
+                    .copy_from_slice(&x[t * hidden..(t + 1) * hidden]);
+            }
+            self.touch_expert(layer, expert);
+            let mut gate = vec![0.0f32; m * inter];
+            let mut up = vec![0.0f32; m * inter];
+            self.matmul_slice(
+                &p("ffn_gate_exps.weight"),
+                expert * inter * gate_rb,
+                inter,
+                hidden,
+                &xe,
+                m,
+                &mut gate,
+            )?;
+            self.matmul_slice(
+                &p("ffn_up_exps.weight"),
+                expert * inter * up_rb,
+                inter,
+                hidden,
+                &xe,
+                m,
+                &mut up,
+            )?;
+            let gb = self.expert_bias(&p("ffn_gate_exps.bias"), expert)?;
+            let ub = self.expert_bias(&p("ffn_up_exps.bias"), expert)?;
+            let mut act = vec![0.0f32; m * inter];
+            for row in 0..m {
+                for i in 0..inter {
+                    let idx = row * inter + i;
+                    let g = (gate[idx] + gb[i]).min(gp.limit);
+                    let u = (up[idx] + ub[i]).clamp(-gp.limit, gp.limit);
+                    act[idx] = (u + 1.0) * g * (1.0 / (1.0 + (-gp.alpha * g).exp()));
+                }
+            }
+            let mut down = vec![0.0f32; m * hidden];
+            self.matmul_slice(
+                &p("ffn_down_exps.weight"),
+                expert * hidden * down_rb,
+                hidden,
+                inter,
+                &act,
+                m,
+                &mut down,
+            )?;
+            let db = self.expert_bias(&p("ffn_down_exps.bias"), expert)?;
+            for (row, &(t, slot)) in group.iter().enumerate() {
+                let w = weights[t][slot];
+                let dst = &mut contrib[(t * k + slot) * hidden..(t * k + slot + 1) * hidden];
+                for i in 0..hidden {
+                    dst[i] = w * (down[row * hidden + i] + db[i]);
+                }
+            }
+        }
+
+        let mut out = vec![0.0f32; n * hidden];
+        for t in 0..n {
+            for slot in 0..k {
+                let src = &contrib[(t * k + slot) * hidden..(t * k + slot + 1) * hidden];
+                for i in 0..hidden {
+                    out[t * hidden + i] += src[i];
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// MoE de OLMoE por lotes (sin sesgos, activación SwiGLU).
+    fn moe_forward_batch(&self, layer: usize, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let result = self.moe_forward_batch_inner(layer, x, n);
+        if profile_enabled() {
+            self.profile_moe_ns
+                .set(self.profile_moe_ns.get() + started.elapsed().as_nanos() as u64);
+        }
+        result
+    }
+
+    fn moe_forward_batch_inner(&self, layer: usize, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let hidden = self.cfg.hidden;
+        let inter = self.cfg.intermediate;
+        let experts = self.cfg.experts;
+
+        let mut probs = vec![0.0f32; n * experts];
+        self.matmul(&p("ffn_gate_inp.weight"), x, n, &mut probs)?;
+
+        let mut orders: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut weights: Vec<Vec<f32>> = Vec::with_capacity(n);
+        {
+            let mut usage = self.usage.borrow_mut();
+            for t in 0..n {
+                let row = &mut probs[t * experts..(t + 1) * experts];
+                softmax_inplace(row);
+                let mut order: Vec<usize> = (0..experts).collect();
+                if let Some(mask) = &self.expert_mask {
+                    let bits = mask[layer];
+                    order.retain(|&e| bits & (1u64 << e) != 0);
+                    if order.is_empty() {
+                        return Err(Error::new(format!(
+                            "capa {layer}: la máscara de expertos no deja ninguno"
+                        )));
+                    }
+                }
+                order.sort_by(|&a, &b| {
+                    row[b]
+                        .partial_cmp(&row[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.cmp(&b))
+                });
+                let k = self.cfg.top_k.min(order.len());
+                if let Some(u) = usage.as_mut() {
+                    for &e in &order[..k] {
+                        u[layer][e] += 1;
+                    }
+                }
+                let mut w: Vec<f32> = order[..k].iter().map(|&e| row[e]).collect();
+                if self.renormalize_moe {
+                    let sum: f32 = w.iter().sum();
+                    if sum > 0.0 {
+                        for v in w.iter_mut() {
+                            *v /= sum;
+                        }
+                    }
+                }
+                orders.push(order[..k].to_vec());
+                weights.push(w);
+            }
+        }
+        let k = self.cfg.top_k.min(experts);
+        self.apply_tics(layer, n * k);
+
+        let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); experts];
+        for t in 0..n {
+            for (slot, &e) in orders[t].iter().enumerate() {
+                groups[e].push((t, slot));
+            }
+        }
+
+        let gate_rb = self.tensor_info(&p("ffn_gate_exps.weight"))?.row_bytes()?;
+        let up_rb = self.tensor_info(&p("ffn_up_exps.weight"))?.row_bytes()?;
+        let down_rb = self.tensor_info(&p("ffn_down_exps.weight"))?.row_bytes()?;
+        let mut contrib = vec![0.0f32; n * k * hidden];
+        for (expert, group) in groups.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let m = group.len();
+            let mut xe = vec![0.0f32; m * hidden];
+            for (row, &(t, _)) in group.iter().enumerate() {
+                xe[row * hidden..(row + 1) * hidden]
+                    .copy_from_slice(&x[t * hidden..(t + 1) * hidden]);
+            }
+            self.touch_expert(layer, expert);
+            let mut gate = vec![0.0f32; m * inter];
+            let mut up = vec![0.0f32; m * inter];
+            self.matmul_slice(
+                &p("ffn_gate_exps.weight"),
+                expert * inter * gate_rb,
+                inter,
+                hidden,
+                &xe,
+                m,
+                &mut gate,
+            )?;
+            self.matmul_slice(
+                &p("ffn_up_exps.weight"),
+                expert * inter * up_rb,
+                inter,
+                hidden,
+                &xe,
+                m,
+                &mut up,
+            )?;
+            let mut act = vec![0.0f32; m * inter];
+            for row in 0..m {
+                for i in 0..inter {
+                    let idx = row * inter + i;
+                    act[idx] = silu(gate[idx]) * up[idx];
+                }
+            }
+            let mut down = vec![0.0f32; m * hidden];
+            self.matmul_slice(
+                &p("ffn_down_exps.weight"),
+                expert * hidden * down_rb,
+                hidden,
+                inter,
+                &act,
+                m,
+                &mut down,
+            )?;
+            for (row, &(t, slot)) in group.iter().enumerate() {
+                let w = weights[t][slot];
+                let dst = &mut contrib[(t * k + slot) * hidden..(t * k + slot + 1) * hidden];
+                for i in 0..hidden {
+                    dst[i] = w * down[row * hidden + i];
+                }
+            }
+        }
+
+        let mut out = vec![0.0f32; n * hidden];
+        for t in 0..n {
+            for slot in 0..k {
+                let src = &contrib[(t * k + slot) * hidden..(t * k + slot + 1) * hidden];
+                for i in 0..hidden {
+                    out[t * hidden + i] += src[i];
+                }
             }
         }
         Ok(out)

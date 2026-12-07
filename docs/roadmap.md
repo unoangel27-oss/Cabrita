@@ -43,11 +43,36 @@ with a bounded expert cache; prefill of a 71-token prompt **<15 s**.
 
 **Constraint set by the user (2026-12-06):** holding 20+ GB of RAM is not
 viable on the reference laptop, so the “more expert cache” route is closed.
-Phase 4 must reach **at most 8 tok/s without exceeding 2 GB of process RAM**,
-after all Phase 3 milestones, and then open the engine to NVIDIA and to
-MoE-specific formats so anyone can run it.
+Phase 4 must reach **8 tok/s without exceeding 2 GB**, after all Phase 3
+milestones, and then open the engine to NVIDIA and to MoE-specific formats so
+anyone can run it. **Quality is not negotiable:** no cut that changes the model
+(top-2 routing, experts at 2 bit, quantized KV) is accepted for speed.
 
-The lever is not bandwidth, it is **bytes moved per token**. Today a token
+### The accounting trap that decides this phase
+
+Today's “4.17 tok/s with 1.16 GB RSS” is not a 1.16 GB workload. On this
+machine, right after a run, `/proc/meminfo` reports **`Cached: 10.66 GB`**: Linux
+keeps the 11 GB `.ukj` in the page cache, and the process only counts as RSS the
+pages it touches. Measured as *total RAM*, streaming is ~11 GB, not 1.2 GB.
+
+So a real 2 GB cap means the page cache cannot hold the model either, and the
+missing weights come from the SSD every token. With expert traffic of 1.27 GB
+per token and an NVMe at ~2.5–3 GB/s, the ceiling is **~2–2.5 tok/s**, not 8.
+
+| Reading of “2 GB” | Weight traffic per token | Realistic ceiling |
+|---|---|---:|
+| Process RSS only, page cache free to hold the model | ~0 (all resident in cache) | 6+ tok/s (what we measure now) |
+| Total RAM, page cache included | ~1.27 GB from SSD | ~2–2.5 tok/s |
+| Total RAM, with a 2 GB resident working set | ~0.3 GB from SSD | ~4–6 tok/s |
+
+**Honest position:** with quality untouched and 2 GB of *total* RAM, 8 tok/s is
+not reachable on this laptop for gpt-oss-20b. The levers that raise speed
+without touching quality are limited to: faster kernels (microbench already
+shows Q4_K at 29 GB/s vs 13.7 GB/s sustained), overlapped I/O prefetch, and
+**speculative decoding** with a small draft model, which is mathematically
+lossless and can multiply tokens per weight pass.
+
+The lever is not bandwidth alone, it is **bytes moved per token**. Today a token
 touches ~2.29 GB (1.27 GB experts + 0.40 GB attention + 0.615 GB `output.weight`
 Q8_0) and 6 tok/s means the engine already sustains ~13.7 GB/s. At that same
 throughput, ~1.2 GB per token would give ~11 tok/s; the cap of 8 tok/s is
@@ -67,11 +92,15 @@ must pass the same gate as F3.1 (perplexity within 1 % of the full top-4 Q4_K_S
 reference and top-1 stable); a cut that wins speed and loses quality is
 rejected, not shipped.
 
+**Rejected cuts (not available under the no-quality rule):** top-2 experts,
+experts at Q2/IQ2, `output.weight` at Q4, quantized KV. Each one saves 0.2–0.9
+GB per token and each one changes the output, so it is out.
+
 | ID | Front | Deliverable | Done when |
 |---|---|---|---|
-| F4.1 | Byte budget profile | Per-tensor, per-token byte accounting with a hard `--ram-budget` ceiling; the engine refuses a config that cannot fit | A report that says exactly where the 2.29 GB go and which cuts are available; budget enforced at load time |
-| F4.2 | Fewer bytes per token | Per-role quantization (experts vs attention vs output), expert-only 2–3 bit, optional top-2 routing under a flag | ≤1.5 GB per token, 71-token prefill still <5 s, and the parity/quality gate passes or the cut is rejected |
-| F4.3 | Extreme mmap and I/O | `mmap` + `MADV_WILLNEED`/`MADV_SEQUENTIAL` prefetch of the next layer, optional `io_uring`, page-cache aware eviction, no per-layer `DONTNEED` thrash | 8 tok/s with **peak RSS ≤2 GB** on this laptop; no OOM, no swap |
+| F4.1 | Byte budget profile | Per-tensor, per-token byte accounting with a hard `--ram-budget` ceiling that counts resident pages *and* the file's page cache; the engine refuses a config that cannot fit | A report that says exactly where the 2.29 GB go; budget enforced at load time; `Cached` measured too, not only RSS |
+| F4.2 | Extreme optimization, quality intact | Faster quantized kernels (target 20–29 GB/s, the microbench ceiling), overlapped `mmap` prefetch, and **speculative decoding** with a small draft model; no change to the maths | Higher tok/s with **identical** output to the current engine (PPL 8,6343 and top-1 unchanged, not merely within 1 %); a cut that changes the model is rejected |
+| F4.3 | Extreme mmap and I/O | `mmap` + `MADV_WILLNEED`/`MADV_SEQUENTIAL` prefetch of the next layer, optional `io_uring`, page-cache aware eviction, no per-layer `DONTNEED` thrash | Measured ceiling at 2 GB **total** RAM, reported as such; no OOM, no swap |
 | F4.4 | Vulkan backend, honest scope | Keep and finish the Vulkan path for machines with a real GPU; state plainly that on the Vega 8 iGPU it shares the same DDR4 bus and adds no bandwidth | Measured on iGPU (no regression vs CPU) and documented as an accelerator for dGPU hosts, not a RAM fix |
 | F4.5 | NVIDIA / CUDA backend | CUDA kernels for the same quantized blocks, VRAM budget and CPU fallback per layer | gpt-oss-20b runs on a CUDA host with the same output as CPU; install doc and CI job |
 | F4.6 | MoE-specific formats | Import and store MoE-native layouts: per-expert quant, per-expert offsets, mixed quant by tensor role, and the GGUF MoE variants llama.cpp ships | A converter round-trip of a mixed-quant MoE GGUF keeps `verify` OK and parity within gate; documented in the format spec |
@@ -98,10 +127,11 @@ rejected, not shipped.
 8 tok/s × active bytes per token ≤ ~14 GB/s  →  ≤ 1.7 GB active per token
 ```
 
-and, for the working set to stay resident inside 2 GB of RSS, the same weights
-must be ≤~1.5 GB with KV, activations and buffers on top. So the target is a
-**smaller working set, not a bigger cache**: fewer bytes per token, all of them
-mapped and resident.
+and, for the working set to stay resident inside 2 GB of **total** RAM, the same
+weights must be ≤~1.5 GB with KV, activations and buffers on top — impossible
+without cutting quality. So the honest statement is: **speed is whatever the
+lossless optimizations give inside 2 GB**, and that number is measured, not
+promised. Quality first, RAM second, speed third.
 
 **Vulkan does not change this on the reference laptop.** The Ryzen 7 5825U has
 a Vega 8 iGPU that shares the same DDR4 bus; it can take work off the cores, but

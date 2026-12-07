@@ -39,6 +39,43 @@ with a bounded expert cache; prefill of a 71-token prompt **<15 s**.
 | F3.7 | World editor: selective pruning | Show each world's experts, compute the experts **predominant** in that world (high activation, low overlap with other worlds), prune only those on a copy, and re-run perplexity/QA before/after; never delete shared experts or the whole world by default | Pruning a world reduces its footprint while the base model keeps its QA/perplexity within the agreed margin; backup and rollback tested |
 | F3.8 | 64B @ 23 tok/s study | Measure the bandwidth ceiling and state the conditions under which a 64B model can reach 23 tok/s, or reject the target | A short report with numbers; no implementation promise until the ceiling is proven |
 
+## Phase 4 — “≤2 GB and 8 tok/s, then other hardware”
+
+**Constraint set by the user (2026-12-06):** holding 20+ GB of RAM is not
+viable on the reference laptop, so the “more expert cache” route is closed.
+Phase 4 must reach **at most 8 tok/s without exceeding 2 GB of process RAM**,
+after all Phase 3 milestones, and then open the engine to NVIDIA and to
+MoE-specific formats so anyone can run it.
+
+The lever is not bandwidth, it is **bytes moved per token**. Today a token
+touches ~2.29 GB (1.27 GB experts + 0.40 GB attention + 0.615 GB `output.weight`
+Q8_0) and 6 tok/s means the engine already sustains ~13.7 GB/s. At that same
+throughput, ~1.2 GB per token would give ~11 tok/s; the cap of 8 tok/s is
+comfortable if the working set fits in RAM, because then nothing is re-read
+from disk.
+
+Where the bytes can go without changing the maths of attention:
+
+| Tensor group | Today | Candidate | Bytes saved |
+|---|---|---:|---:|
+| Experts (top-4 of 32) | 1.27 GB | top-2, or top-4 at Q2/IQ2 | 0.6–0.9 GB |
+| `output.weight` | 0.615 GB (Q8_0) | Q4_K / Q5_0 | ~0.3 GB |
+| Attention / KV | 0.40 GB | Q4 on the projections, KV as today | ~0.2 GB |
+
+**Risk:** top-2 experts *changes the model*, not only the speed. Every byte cut
+must pass the same gate as F3.1 (perplexity within 1 % of the full top-4 Q4_K_S
+reference and top-1 stable); a cut that wins speed and loses quality is
+rejected, not shipped.
+
+| ID | Front | Deliverable | Done when |
+|---|---|---|---|
+| F4.1 | Byte budget profile | Per-tensor, per-token byte accounting with a hard `--ram-budget` ceiling; the engine refuses a config that cannot fit | A report that says exactly where the 2.29 GB go and which cuts are available; budget enforced at load time |
+| F4.2 | Fewer bytes per token | Per-role quantization (experts vs attention vs output), expert-only 2–3 bit, optional top-2 routing under a flag | ≤1.5 GB per token, 71-token prefill still <5 s, and the parity/quality gate passes or the cut is rejected |
+| F4.3 | Extreme mmap and I/O | `mmap` + `MADV_WILLNEED`/`MADV_SEQUENTIAL` prefetch of the next layer, optional `io_uring`, page-cache aware eviction, no per-layer `DONTNEED` thrash | 8 tok/s with **peak RSS ≤2 GB** on this laptop; no OOM, no swap |
+| F4.4 | Vulkan backend, honest scope | Keep and finish the Vulkan path for machines with a real GPU; state plainly that on the Vega 8 iGPU it shares the same DDR4 bus and adds no bandwidth | Measured on iGPU (no regression vs CPU) and documented as an accelerator for dGPU hosts, not a RAM fix |
+| F4.5 | NVIDIA / CUDA backend | CUDA kernels for the same quantized blocks, VRAM budget and CPU fallback per layer | gpt-oss-20b runs on a CUDA host with the same output as CPU; install doc and CI job |
+| F4.6 | MoE-specific formats | Import and store MoE-native layouts: per-expert quant, per-expert offsets, mixed quant by tensor role, and the GGUF MoE variants llama.cpp ships | A converter round-trip of a mixed-quant MoE GGUF keeps `verify` OK and parity within gate; documented in the format spec |
+
 ## Order
 
 1. **F3.1** and **F3.2** in parallel: correctness and the kernel share the same
@@ -49,6 +86,28 @@ with a bounded expert cache; prefill of a 71-token prompt **<15 s**.
 4. **F3.5–F3.7** after F3.2, because the GUI and the editor must not ship on top
    of a 1 tok/s engine.
 5. **F3.8** as a short research spike now, before promising the 64B figure.
+6. **F4.1–F4.3** after Phase 3 closes: budget, fewer bytes, extreme mmap. This is
+   the only route to 8 tok/s at ≤2 GB; the expert-cache route is closed.
+7. **F4.4–F4.6** after the 2 GB target holds on this laptop: other hardware and
+   MoE-native formats, so a user with an NVIDIA card does not need this laptop's
+   constraints.
+
+## The 8 tok/s / 2 GB target
+
+```
+8 tok/s × active bytes per token ≤ ~14 GB/s  →  ≤ 1.7 GB active per token
+```
+
+and, for the working set to stay resident inside 2 GB of RSS, the same weights
+must be ≤~1.5 GB with KV, activations and buffers on top. So the target is a
+**smaller working set, not a bigger cache**: fewer bytes per token, all of them
+mapped and resident.
+
+**Vulkan does not change this on the reference laptop.** The Ryzen 7 5825U has
+a Vega 8 iGPU that shares the same DDR4 bus; it can take work off the cores, but
+it cannot add bandwidth, which is the limit. Vulkan and CUDA matter for hosts
+that bring their own VRAM.
+
 
 ## The 64B / 23 tok/s target
 
@@ -66,5 +125,6 @@ machine, and llama.cpp cannot do it either. The target only makes sense for a
 (16–32 GB) do not fit in RAM, so disk streaming would dominate.
 
 **Honest position:** 23 tok/s is a north star for sparse models, not a promise
-for 64B dense models. The first real milestone is 10–12 tok/s on gpt-oss-20b,
-which llama.cpp already proves this hardware can reach.
+for 64B dense models. The first real milestone was 10–12 tok/s on gpt-oss-20b;
+the user replaced it with **8 tok/s at ≤2 GB RSS** (Phase 4), which is stricter
+in RAM and looser in speed, and is the target the engine is now built around.

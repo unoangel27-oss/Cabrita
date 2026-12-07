@@ -25,6 +25,43 @@ fn human(n: u64) -> String {
     fmt_bytes(n)
 }
 
+/// Valida las taxonomías embebidas: huella canónica, arquitectura y forma
+/// mínima de cada mundo. Devuelve el resumen y si todo cuadra.
+fn check_worlds(h: &crate::format::Header) -> (Vec<Value>, bool) {
+    let mut out = Vec::with_capacity(h.worlds.len());
+    let mut ok = true;
+    for e in &h.worlds {
+        let checksum_ok = crate::format::canonical_checksum(&e.worlds)
+            .map(|c| c == e.checksum)
+            .unwrap_or(false);
+        let list = e.worlds.as_array().cloned().unwrap_or_default();
+        let mut ids = std::collections::HashSet::new();
+        let ids_unique = list.iter().all(|w| {
+            w.get("id")
+                .and_then(Value::as_str)
+                .map(|id| ids.insert(id.to_string()))
+                .unwrap_or(false)
+        });
+        let shape_ok = e.feature_dim >= 32
+            && e.feature_dim <= 65536
+            && !e.architecture.is_empty()
+            && list.len() >= 2
+            && ids_unique;
+        ok &= checksum_ok && shape_ok;
+        out.push(serde_json::json!({
+            "id": e.id,
+            "architecture": e.architecture,
+            "feature_dim": e.feature_dim,
+            "worlds_count": list.len(),
+            "worlds_ids": ids.into_iter().collect::<Vec<_>>(),
+            "checksum": e.checksum,
+            "checksum_ok": checksum_ok,
+            "shape_ok": shape_ok,
+        }));
+    }
+    (out, ok)
+}
+
 pub fn inspect_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Value {
     let h = &ukj.header;
     let total_parts = h.partes.unwrap_or(1);
@@ -95,6 +132,7 @@ pub fn inspect_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> V
         "subparameter_count": subs_count,
         "densities_count": h.densities.allowed.len(),
         "operators_count": h.operators.len(),
+        "worlds_count": h.worlds.len(),
         "tensor_count": tensor_count,
         "payload_bytes": ukj.container.payload_len,
         "checks": {
@@ -109,6 +147,12 @@ pub fn inspect_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> V
         },
         "message": if ok { "contenedor UKJ válido" } else { "el .subs no es válido" },
     });
+    let (worlds, worlds_ok) = check_worlds(h);
+    report["worlds"] = Value::Array(worlds);
+    report["checks"]["worlds"] = Value::Bool(worlds_ok);
+    if !worlds_ok {
+        report["message"] = Value::String("las taxonomías embebidas no son válidas".into());
+    }
     if let Some(s) = subs {
         report["subs"] = serde_json::to_value(s).unwrap_or(Value::Null);
     }
@@ -153,7 +197,8 @@ pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Va
     };
 
     let ok_subs = subs.map(|s| s.ok).unwrap_or(true);
-    let ok = ok_subs;
+    let (_, ok_worlds) = check_worlds(h);
+    let ok = ok_subs && ok_worlds;
     json!({
         "ok": ok,
         "file": ukj.path().display().to_string(),
@@ -169,8 +214,15 @@ pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Va
             "trailer": true,
             "payload_sha256": deep,
             "subs": ok_subs,
+            "worlds": ok_worlds,
         },
-        "message": if ok { "UKJ válido" } else { "el .subs no es válido" },
+        "message": if ok {
+            "UKJ válido"
+        } else if !ok_worlds {
+            "las taxonomías embebidas no son válidas"
+        } else {
+            "el .subs no es válido"
+        },
     })
 }
 
@@ -196,6 +248,28 @@ pub fn format_summary(report: &Value, show_tensors: bool) -> String {
     out.push_str(&format!(
         "UKJ v{version} · {model} · {quant} · {tensors} tensores · {params} parámetros\n"
     ));
+    if let Some(n) = report.get("worlds_count").and_then(|v| v.as_u64()) {
+        if n > 0 {
+            let ids: Vec<String> = report
+                .get("worlds")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|w| {
+                            format!(
+                                "{} ({})",
+                                w.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                w.get("architecture")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("?")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push_str(&format!("mundos embebidos: {n} · {}\n", ids.join(", ")));
+        }
+    }
     let payload = report
         .get("payload_bytes")
         .and_then(|v| v.as_u64())

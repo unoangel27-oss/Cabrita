@@ -14,6 +14,12 @@ pub struct PerplexityReport {
     pub density: String,
     pub tokens: usize,
     pub nll: f64,
+    /// Perplejidad acumulada tras cada trozo de `ctx` tokens.
+    #[serde(default)]
+    pub chunk_ppl: Vec<f64>,
+    /// Posiciones iniciales de cada trozo que no se puntúan (ventana del maestro).
+    #[serde(default)]
+    pub skipped_first: usize,
     pub perplexity: f64,
     pub text_bytes: usize,
 }
@@ -109,6 +115,21 @@ pub fn perplexity_tokens(
     ctx: usize,
     text_bytes: usize,
 ) -> Result<PerplexityReport> {
+    perplexity_tokens_window(model, tokens, ctx, 0, text_bytes)
+}
+
+/// Perplejidad puntuando solo las posiciones `>= skip_first` de cada trozo.
+///
+/// `llama-perplexity` (b12900 y posteriores) usa `skip_first = ctx / 2` para
+/// no puntuar el arranque en frío de cada trozo; sin ese ajuste las cifras no
+/// son comparables.
+pub fn perplexity_tokens_window(
+    model: &mut OlmoeModel,
+    tokens: &[u32],
+    ctx: usize,
+    skip_first: usize,
+    text_bytes: usize,
+) -> Result<PerplexityReport> {
     if ctx < 2 {
         return Err(Error::new("ctx debe ser al menos 2 para la perplejidad"));
     }
@@ -120,16 +141,30 @@ pub fn perplexity_tokens(
     }
     let mut nll = 0.0f64;
     let mut predicted = 0usize;
+    let mut chunk_ppl = Vec::new();
+    let trace = std::env::var("CABRITA_PPL_TRACE").is_ok();
     for chunk in tokens.chunks(ctx) {
         if chunk.len() < 2 {
+            continue;
+        }
+        let n_scored = chunk.len() - 1 - skip_first.min(chunk.len() - 1);
+        if n_scored == 0 {
             continue;
         }
         let mut cache = new_cache(model, ctx);
         for i in 0..chunk.len() - 1 {
             let logits = model.forward_token(chunk[i], &mut cache)?;
-            nll -= log_softmax_at(&logits, chunk[i + 1] as usize)?;
+            if i < skip_first {
+                continue;
+            }
+            let lp = log_softmax_at(&logits, chunk[i + 1] as usize)?;
+            if trace {
+                eprintln!("ppl token pos={i} target={} logprob={lp:.4}", chunk[i + 1]);
+            }
+            nll -= lp;
         }
-        predicted += chunk.len() - 1;
+        predicted += n_scored;
+        chunk_ppl.push((nll / predicted as f64).exp());
     }
     if predicted == 0 {
         return Err(Error::new("no hay tokens evaluables en el texto"));
@@ -139,6 +174,8 @@ pub fn perplexity_tokens(
         density: model.density().to_string(),
         tokens: predicted,
         nll,
+        chunk_ppl,
+        skipped_first: skip_first,
         perplexity: (nll / predicted as f64).exp(),
         text_bytes,
     })
@@ -157,6 +194,21 @@ pub fn token_probs(
     max_positions: Option<usize>,
 ) -> Result<ParityReport> {
     let tokens = model.tokenizer.encode(text);
+    token_probs_tokens(model, tokens, ctx, top_k, max_positions, text)
+}
+
+/// Igual que `token_probs`, pero con los ids ya tokenizados por el maestro.
+///
+/// Permite comparar distribuciones a cualquier profundidad sin que la
+/// detokenización (que no siempre es reversible) contamine la secuencia.
+pub fn token_probs_tokens(
+    model: &mut OlmoeModel,
+    tokens: Vec<u32>,
+    ctx: usize,
+    top_k: usize,
+    max_positions: Option<usize>,
+    text: &str,
+) -> Result<ParityReport> {
     if tokens.len() < 2 {
         return Err(Error::new("el texto necesita al menos dos tokens"));
     }
@@ -187,7 +239,11 @@ pub fn token_probs(
         model: model.ukj.model_id().to_string(),
         density: model.density().to_string(),
         prompt_tokens: tokens.clone(),
-        prompt_text: model.tokenizer.decode(&tokens),
+        prompt_text: if text.is_empty() {
+            model.tokenizer.decode(&tokens)
+        } else {
+            text.to_string()
+        },
         positions,
         continuation: Vec::new(),
         continuation_text: String::new(),

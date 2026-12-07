@@ -32,6 +32,7 @@ from .format import (
     slugify,
     utc_now,
     validate_header,
+    build_embedded_worlds,
 )
 from .gguf import GGUFReader
 
@@ -218,14 +219,48 @@ def _continued_entries(
     return entries
 
 
+def collect_worlds(
+    source: str,
+    arch: Optional[str],
+    worlds: Optional[str] = None,
+    worlds_dir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Taxonomías a embeber: `--worlds` manda; si no, todo `--worlds-dir`;
+    si tampoco, `worlds/<arch>.json` junto al GGUF o en el directorio actual.
+
+    Se embeben todas las que haya: el runtime elige por arquitectura y una
+    taxonomía de otro modelo no se aplica nunca.
+    """
+    paths: List[Path] = []
+    if worlds:
+        paths = [Path(worlds)]
+    elif worlds_dir:
+        paths = sorted(Path(worlds_dir).glob("*.json"))
+    elif arch:
+        for base in (Path(source).parent, Path.cwd()):
+            cand = base / "worlds" / f"{arch}.json"
+            if cand.is_file():
+                paths = [cand]
+                break
+    out: List[Dict[str, Any]] = []
+    for p in paths:
+        if not p.is_file():
+            raise UkjError(f"no existe la taxonomía de mundos: {p}")
+        try:
+            tax = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise UkjError(f"{p}: JSON inválido: {exc}") from exc
+        out.append(build_embedded_worlds(tax, p.stem))
+    return out
+
+
 def build_header(
     reader: GGUFReader,
     density: str,
     model_id: str,
     source_path: str,
     continue_irregular: bool = False,
-    partes: int | None = None,
-    parte: int | None = None,
+    embedded_worlds: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     p = parse_density(density)
     density = density_code(p)
@@ -287,7 +322,7 @@ def build_header(
     total_params = sum(t.n_elements for t in reader.tensors)
     quant = detect_quantization(reader, Path(source_path).stem)
 
-    return {
+    header: Dict[str, Any] = {
         "format": "UKJ",
         "version": VERSION,
         "created_at": utc_now(),
@@ -327,9 +362,8 @@ def build_header(
         "densities": density_table(density),
         "tensors": tensors,
     }
-    if partes is not None:
-        header["partes"] = int(partes)
-        header["parte"] = int(parte) if parte is not None else 1
+    if embedded_worlds:
+        header["worlds"] = embedded_worlds
     return header
 
 
@@ -342,6 +376,8 @@ def convert_gguf(
     subs_dir: Optional[str] = None,
     force: bool = False,
     continue_irregular: bool = False,
+    worlds: Optional[str] = None,
+    worlds_dir: Optional[str] = None,
     log: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Convierte un GGUF a .ukj y, opcionalmente, materializa su .subs."""
@@ -368,8 +404,24 @@ def convert_gguf(
             f"{reader.file_size / 1e9:.2f} GB, cuantización {quant}"
         )
 
+        embedded = collect_worlds(
+            source,
+            reader.metadata.get("general.architecture"),
+            worlds=worlds,
+            worlds_dir=worlds_dir,
+        )
+        if embedded:
+            log(
+                "taxonomías embebidas: "
+                + ", ".join(f"{e['id']} ({e['architecture']})" for e in embedded)
+            )
         header = build_header(
-            reader, density, mid, source, continue_irregular=continue_irregular
+            reader,
+            density,
+            mid,
+            source,
+            continue_irregular=continue_irregular,
+            embedded_worlds=embedded,
         )
         payload_len = header["payload"]["length"]
         log(
@@ -434,6 +486,8 @@ def convert_gguf(
         "seconds": round(time.time() - t0, 2),
         "subs": None,
         "continued_tensors": header["model"].get("continued_tensors", 0),
+        "worlds_embedded": len(header.get("worlds", [])),
+        "worlds_ids": [w["id"] for w in header.get("worlds", [])],
     }
     log(f".ukj escrito: {result['size'] / 1e9:.2f} GB")
 

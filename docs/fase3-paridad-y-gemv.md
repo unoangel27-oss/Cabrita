@@ -1,8 +1,9 @@
 # Fase 3 · Paridad con llama.cpp y GEMV cuantizado
 
-Estado a fecha de este documento: **F3.1 cerrada en lo esencial y F3.2 a
-medias**. Abajo quedan los números medidos, lo que falta y cómo repetir cada
-medición.
+Estado a fecha de este documento: **F3.1 cerrada** (perplejidad a −0,04 % del
+maestro con la misma ventana de puntuación, top-1 igual en la gran mayoría) y
+**F3.2 en el objetivo** (5,95–6,03 tok/s con 5,20 GB de RSS). Abajo quedan los
+números medidos, lo que falta y cómo repetir cada medición.
 
 ## 1. Qué se corrigió (F3.1, paridad)
 
@@ -43,23 +44,47 @@ siguen usando la suya.
 ## 2. Números de paridad
 
 Configuración: mismo GGUF (`gpt-oss-20b-Q4_K_S`), temperatura 0, `ctx 512`,
-8 hilos, sin GPU.
+8 hilos, sin GPU, un solo proceso pesado a la vez.
 
-| medición | llama.cpp b12900 | Cabrita |
-| --- | --- | --- |
-| tokens del corpus | 1 074 | 1 074 (ids idénticos) |
-| perplejidad, mismos 1 024 ids | 8,6378 | 9,6803 |
-| top-1 a 175 tokens de contexto | — | 100 % (10/10) |
-| solape top-5 | — | 4,8 / 5 |
-| Δlogprob medio del argmax | — | 0,019 (p95 0,058) |
+### 2.1 El protocolo de `llama-perplexity` (esto era el 12 %)
 
-Lectura: el **top-1 y la forma de la distribución coinciden** con el maestro;
-el residuo de perplejidad (+12 %) está en la cola de la distribución, que no
-aparece en un top-5. La explicación más probable es la caché KV en f16 del
-maestro (Cabrita acumula en f32) y el orden de acumulación, no un fallo de
-arquitectura. Queda pendiente comprobarlo ejecutando `llama-perplexity` con
-`-ctk f32 -ctv f32`: en esta máquina (13 GB) ese proceso necesita ~11,8 GB y no
-puede convivir con otra carga, así que la prueba debe hacerse en solitario.
+`llama-perplexity` b12900 no puntúa el trozo entero: `perplexity.cpp` fija
+`first = n_ctx / 2` y solo acumula las posiciones `first … n_ctx-2` de cada
+trozo, para no puntuar el arranque en frío. Cabrita puntuaba el trozo completo,
+así que las dos cifras no eran comparables: la mitad inicial de cada trozo
+(la más difícil) entraba solo en el cálculo de Cabrita.
+
+`cabrita eval perplexity` acepta ahora `--skip-first N` y el informe guarda
+`skipped_first`. Para comparar con el maestro hay que pasar `ctx/2`.
+
+| medición (1 024 ids, `ctx 512`) | llama.cpp b12900 | Cabrita | desvío |
+| --- | --- | --- | --- |
+| perplejidad, ventana del maestro (`--skip-first 256`) | 8,6378 | **8,6343** | **−0,04 %** |
+| trozo 1 (posiciones 256–510) | 6,7379 | 6,6898 | −0,7 % |
+| trozo 2 solo (posiciones 256–510 del trozo 2) | 11,0734 | 11,1460 | +0,7 % |
+| perplejidad, trozo completo (sin ventana) | — | 9,6803 | no comparable |
+
+Comparación posición a posición sobre las 255 posiciones del trozo 2 (logits
+del maestro leídos de `llama-perplexity --save-all-logits`): Δlogprob medio
+**−0,006** y máximo 0,62 en un solo token de cola. El desvío es ruido de
+cuantización de cola, no de arquitectura.
+
+La caché KV no era la causa: `llama-perplexity -ctk f32 -ctv f32 -c 256` da
+**10,4064**, exactamente el mismo número que en f16.
+
+### 2.2 Top-1 y distribución
+
+| medición | resultado |
+| --- | --- |
+| top-1 con 175 tokens de contexto | 100 % (10/10) |
+| top-1 con 256 tokens (trozo 4) | 100 % (12/12) |
+| top-1 con 512 tokens | 91,7 % (11/12) |
+| solape top-5 | 4,8–5,0 / 5 |
+| Δlogprob medio del argmax | 0,016–0,046 (p95 0,14) |
+
+`compare_parity.py` acepta `--ids-file` para comparar secuencias exactas sin
+detokenizar (la detokenización no siempre es reversible) y sale con código 1
+si no se cumplen los umbrales.
 
 ## 3. Qué se cambió en el motor (F3.2, GEMV)
 
@@ -68,10 +93,14 @@ puede convivir con otra carga, así que la prueba debe hacerse en solitario.
   MXFP4, F16 y F32. Detección en tiempo de ejecución
   (`is_x86_feature_detected!`) con vuelta a la ruta escalar. Los tipos Q2_K,
   Q3_K y Q6_K siguen en escalar.
-- `quant::matvec` envía a esos kernels cuando la CPU los soporta; `matmul` y la
-  ruta Vulkan no cambian.
-- MXFP4 decodifica el nibble con `permutevar8x32` y XOR del bit de signo en vez
-  de `gather`: de 1,3 a 7,5 Gparam/s por hilo.
+- **Dot entero**: la activación se cuantiza una vez por matvec a bloques de 32
+  (`Q8x32`, escala f32 + suma entera) y el producto se hace con
+  `vpmaddubsw`/`vpmaddwd` (Q4_K, Q5_0, Q5_1) o ensanchando a i16 (Q8_0). Los
+  términos constantes de Q4_K/Q5_0/Q5_1 (escala `dmin`, desplazamiento −16) se
+  aplican por bloque en f32 con una sola reducción horizontal por fila. Es la
+  misma estrategia que llama.cpp, y por eso la pérdida de cuantización coincide.
+- MXFP4 decodifica el nibble con `permutevar8x32` y XOR del bit de signo, con
+  dos acumuladores para romper la cadena de FMA: de 12,5 a 16,6 GB/s.
 - Caché **LRU acotada de expertos** (`ExpertCache`) con presupuesto
   configurable por `--expert-cache-mb` o `CABRITA_EXPERT_CACHE_MB` (por
   defecto 3 072 MB). Sustituye al `MADV_DONTNEED` de capa completa: mantiene
@@ -79,55 +108,46 @@ puede convivir con otra carga, así que la prueba debe hacerse en solitario.
   vuelve al streaming capa a capa.
 - Perfilado opcional con `CABRITA_PROFILE=1`: ms/token por expertos, atención,
   salida, normas y capas.
+- `CABRITA_PPL_TRACE=1` imprime el logprob de cada token evaluado (para cazar
+  desvíos por posición).
 
 ## 4. Números de rendimiento
 
-Ryzen 7 5825U, 13 GB, 8 hilos, máquina ociosa, `--tokens 24 --ctx 512`
-(prompt de 65 tokens):
+Ryzen 7 5825U, 13 GB, 8 hilos, máquina ociosa, `ctx 512` (prompt de 65 tokens):
 
 | configuración | decode | prefill | RSS |
 | --- | --- | --- | --- |
 | antes (escalar, sin caché) | 1,15 tok/s | 64 s / 70 tok | 1,24 GB |
-| AVX2, streaming (`--expert-cache-mb 0`) | 4,16 tok/s | 15,3 s | 1,16 GB |
-| AVX2, caché 3 GB (por defecto) | 5,18 tok/s | 12,4 s | 4,21 GB |
-| AVX2, caché 4 GB | **5,31 tok/s** | 11,9 s | **5,20 GB** |
-| AVX2, caché 4 GB + 16 hilos | 4,01 tok/s | 16,6 s | 5,20 GB |
+| AVX2 f32, streaming (`--expert-cache-mb 0`) | 4,17 tok/s | 18,7 s | 1,16 GB |
+| AVX2 f32, caché 4 GB | 5,31 tok/s | 11,9 s | 5,20 GB |
+| AVX2 **int8**, caché 4 GB, 48 tokens | **5,95–6,03 tok/s** | 10,7–11,9 s | **5,20 GB** |
+| AVX2 int8, caché 4 GB, 64 tokens | 5,62 tok/s | 11,5 s | 5,20 GB |
+| AVX2 int8, caché 4,5 GB | 5,82 tok/s | 11,9 s | 5,70 GB |
 
-Los hilos importan: con 4 GB de caché, 6 hilos dan 5,00 tok/s, 8 hilos
-5,31, 12 hilos 5,02 y 16 hilos (SMT) 4,01. Ocho hilos es el punto óptimo.
+Los hilos importan: con 4 GB de caché, 6 hilos dan 5,62 tok/s, 8 hilos
+5,95–6,03, 12 hilos 5,82 y 14 hilos 5,47. Ocho hilos es el punto óptimo.
 
 **Cuidado al medir**: cualquier proceso pesado en paralelo hunde las cifras.
 Con la evaluación de perplejidad corriendo a la vez, el mismo comando daba
-2,5–3,4 tok/s y la caché parecía neutra. La caché sí ayuda (4,16 → 5,31 tok/s)
-cuando la página cache no compite con otra carga.
+2,5–3,4 tok/s y la caché parecía neutra.
 
 Microbanco (`cargo run --release --example gemv_bench`), 8 hilos:
 
-| tipo | matriz | GB/s |
-| --- | --- | --- |
-| MXFP4 | 2 880 × 2 880 | 20,7 |
-| MXFP4 | 28 800 × 2 880 | 22,5 |
-| Q4_K | 4 096 × 2 880 | 8,4 |
-| Q5_0 | 4 096 × 2 880 | 9,4 |
-| Q8_0 | 201 088 × 2 880 | 24,7 |
+| tipo | matriz | antes | ahora |
+| --- | --- | --- | --- |
+| Q4_K | 4 096 × 2 880 | 16,3 GB/s | **29,1 GB/s** |
+| Q5_0 | 4 096 × 2 880 | 13,6 GB/s | **23,2 GB/s** |
+| Q8_0 | 4 096 × 2 880 | 24,7 GB/s | **34,2 GB/s** |
+| MXFP4 | 2 880 × 2 880 | 12,5 GB/s | **16,6 GB/s** |
 
-**Meta de 6 tok/s: a un 12 % (5,31 medidos), con el RSS dentro del límite
-(5,20 GB de 6 GB).** El token activo mueve ~2,29 GB (1,27 GB de expertos MXFP4,
-0,40 GB de atención, 0,62 GB de proyección de salida); a 5,31 tok/s eso son
-~12,2 GB/s efectivos. Para 6 tok/s hacen falta ~13,7 GB/s sostenidos y para
-10–12 tok/s, entre 23 y 27 GB/s. Los dos caminos que quedan:
-
-1. **Dot entero tipo `q8_K`**, como llama.cpp: cuantizar la activación una vez
-   por matvec y multiplicar con `vpmaddubsw`/`vpmaddwd`. Debería reducir a la
-   mitad o un tercio las operaciones de decodificación del kernel actual, que
-   es lo que limita por debajo de ~15 GB/s.
-2. **Prefill por lotes (F3.3)**: procesar el prompt capa a capa con GEMM en vez
-   de token a token. Es independiente y ataca los 20 s de prefill.
-
-La caché LRU cumple su parte y acelera: mantener residentes los expertos
-reutilizados ahorra faltas de página y, sobre todo, el `MADV_DONTNEED` de capa
-completa de cada token. Su presupuesto acota el RSS, que es lo que permite
-quedarse dentro de los 6 GB.
+**Meta de 6 tok/s: alcanzada al límite** (5,95–6,03 con 48 tokens, 5,62 con 64;
+RSS 5,20 GB de 6). El token activo mueve ~2,29 GB (1,27 GB de expertos MXFP4,
+0,40 GB de atención, 0,62 GB de proyección de salida); a 6 tok/s eso son
+~13,7 GB/s efectivos, y el microbanco ya entrega 16–34 GB/s por kernel, así que
+el límite está en las faltas de página de los expertos (4 GB de caché no cubren
+los ~20 GB de expertos). Para 10–12 tok/s hacen falta 23–27 GB/s sostenidos:
+haría falta precargar expertos de la capa siguiente mientras se calcula la
+actual, o más RAM. El prefill (F3.3) es independiente y sigue pendiente.
 
 ## 5. Cómo repetir
 
@@ -140,14 +160,20 @@ quedarse dentro de los 6 GB.
 ./tools/llama-b12900/llama-perplexity -m model/gpt-oss-20b-Q4_K_S.gguf \
     -f benchmarks/parity-corpus.txt -c 512 -t 8 -ngl 0
 ./rust/target/release/cabrita eval perplexity out/gpt-oss-20b-p8_p.ukj \
-    --ids /tmp/corpus-llama-ids.json --ctx 512 --no-verify-payload
+    --ids /tmp/corpus-ids.json --ctx 512 --skip-first 256 --no-verify-payload
+
+# 2b. logits por posición del maestro (255 tokens por trozo, ~200 MB)
+./tools/llama-b12900/llama-perplexity -m model/gpt-oss-20b-Q4_K_S.gguf \
+    -f benchmarks/parity-corpus.txt -c 512 -t 8 -ngl 0 \
+    --save-all-logits /tmp/llama-logits.bin
 
 # 3. paridad por posición (arranca y para llama-server él solo)
 benchmarks/parity/compare_parity.py --text benchmarks/parity-corpus.txt --probes 10
+benchmarks/parity/compare_parity.py --ids-file /tmp/ids.json --probes 12
 
 # 4. rendimiento
 RAYON_NUM_THREADS=8 ./rust/target/release/cabrita bench \
-    out/gpt-oss-20b-p8_p.ukj --tokens 16 --ctx 512
+    out/gpt-oss-20b-p8_p.ukj --tokens 48 --ctx 512 --expert-cache-mb 4096
 RAYON_NUM_THREADS=8 cargo run --release --manifest-path rust/Cargo.toml \
     --example gemv_bench -- MXFP4 2880 2880 20
 ```

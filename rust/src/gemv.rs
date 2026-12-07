@@ -33,6 +33,40 @@ pub fn available() -> bool {
     false
 }
 
+/// Activación cuantizada a int8 por bloques de 32 valores.
+///
+/// `d` es la escala del bloque (`x ≈ d * q`), `bsum` la suma entera de `q`
+/// (para los términos constantes de Q4_K/Q5_0/Q5_1) y `q` los 32 valores.
+#[derive(Clone, Copy)]
+struct Q8x32 {
+    d: f32,
+    bsum: i32,
+    q: [i8; 32],
+}
+
+/// Cuantiza la activación una vez por matvec. El coste (una pasada sobre
+/// `cols` floats) es despreciable frente a mover GB de pesos.
+fn quantize_activation(x: &[f32]) -> Vec<Q8x32> {
+    let mut out = Vec::with_capacity(x.len().div_ceil(32));
+    for chunk in x.chunks(32) {
+        let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let (d, inv) = if amax > 0.0 {
+            (amax / 127.0, 127.0 / amax)
+        } else {
+            (0.0, 0.0)
+        };
+        let mut q = [0i8; 32];
+        let mut bsum = 0i32;
+        for (i, &v) in chunk.iter().enumerate() {
+            let qv = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            q[i] = qv;
+            bsum += qv as i32;
+        }
+        out.push(Q8x32 { d, bsum, q });
+    }
+    out
+}
+
 /// `out[row] = dot(row_weights, x)` con la ruta AVX2.
 #[cfg(target_arch = "x86_64")]
 pub fn matvec_avx2(
@@ -50,23 +84,20 @@ pub fn matvec_avx2(
     if x.len() != cols || out.len() != rows {
         return Err(Error::new("gemv: dimensiones de entrada/salida inválidas"));
     }
-    // Sumas de x por bloque de 32: Q4_K y Q5_1 restan/suman un término
-    // constante por bloque y así evitan un FMA por elemento.
-    let xsum: Vec<f32> = match qt {
-        QuantType::Q4K | QuantType::Q5_1 => {
-            let mut v = Vec::with_capacity(cols.div_ceil(32));
-            for chunk in x.chunks(32) {
-                v.push(chunk.iter().sum());
-            }
-            v
+    // Los tipos con muchos enteros (Q4_K, Q5_0, Q5_1, Q8_0) hacen el dot en
+    // int8: se cuantiza la activación una vez y cada fila usa vpmaddubsw /
+    // vpmaddwd, en vez de convertir cada peso a f32.
+    let q8 = match qt {
+        QuantType::Q4K | QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0 => {
+            Some(quantize_activation(x))
         }
-        _ => Vec::new(),
+        _ => None,
     };
     out.par_iter_mut().enumerate().for_each(|(r, value)| {
         let row = &weights[r * row_bytes..(r + 1) * row_bytes];
         // SAFETY: `available()` comprobó AVX2+FMA+F16C y las longitudes se
         // validaron arriba; cada carga va dentro de los límites de la fila.
-        *value = unsafe { dot_row(qt, row, x, cols, &xsum) };
+        *value = unsafe { dot_row(qt, row, x, cols, q8.as_deref()) };
     });
     Ok(())
 }
@@ -86,14 +117,14 @@ unsafe fn hsum(v: __m256) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_row(qt: QuantType, row: &[u8], x: &[f32], cols: usize, xsum: &[f32]) -> f32 {
+unsafe fn dot_row(qt: QuantType, row: &[u8], x: &[f32], cols: usize, q8: Option<&[Q8x32]>) -> f32 {
     match qt {
         QuantType::F32 => dot_f32(row, x, cols),
         QuantType::F16 => dot_f16(row, x, cols),
-        QuantType::Q8_0 => dot_q8_0(row, x, cols),
-        QuantType::Q5_0 => dot_q5(row, x, cols, 22, xsum),
-        QuantType::Q5_1 => dot_q5(row, x, cols, 24, xsum),
-        QuantType::Q4K => dot_q4k(row, x, cols, xsum),
+        QuantType::Q8_0 => dot_q8_0_i8(row, x, cols, q8.expect("q8 preparado")),
+        QuantType::Q5_0 => dot_q5_i8(row, x, cols, 22, q8.expect("q8 preparado")),
+        QuantType::Q5_1 => dot_q5_i8(row, x, cols, 24, q8.expect("q8 preparado")),
+        QuantType::Q4K => dot_q4k_i8(row, x, cols, q8.expect("q8 preparado")),
         QuantType::MXFP4 => dot_mxfp4(row, x, cols),
         _ => {
             // Q2_K/Q3_K/Q6_K siguen en la ruta escalar.
@@ -142,123 +173,131 @@ unsafe fn dot_f16(row: &[u8], x: &[f32], cols: usize) -> f32 {
     s
 }
 
+/// 32 bytes sin signo (0..31) por 32 int8: 8 sumas de 4 productos.
+///
+/// Se devuelve el vector i32 para aplicar la escala f32 por bloque y hacer
+/// una sola reducción horizontal por fila, no una por bloque.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd_u8_i8_32(w: __m256i, x: __m256i) -> __m256i {
+    // 31*127*2 = 7874, cabe de sobra en i16; maddubs no satura aquí.
+    _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), _mm256_set1_epi16(1))
+}
+
+/// 32 int8 por 32 int8 (Q8_0, ambos con signo): 8 sumas de 4 productos.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd_i8_i8_32(w: __m256i, x: __m256i) -> __m256i {
+    let wlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w));
+    let whi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w, 1));
+    let xlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x));
+    let xhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1));
+    let lo = _mm256_madd_epi16(wlo, xlo);
+    let hi = _mm256_madd_epi16(whi, xhi);
+    _mm256_add_epi32(lo, hi)
+}
+
+/// Bits altos de Q5 (`qh`) como 16 bytes con 0x10 donde el bit está puesto.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn q5_high_bytes(qh: u32) -> (__m128i, __m128i) {
+    let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    let pick = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    let qv = _mm_set1_epi32(qh as i32);
+    let lo_src = _mm_shuffle_epi8(qv, pick);
+    let hi_src = _mm_shuffle_epi8(_mm_srli_epi32(qv, 16), pick);
+    let zero = _mm_setzero_si128();
+    let mask = _mm_set1_epi8(0x10);
+    let lo = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(lo_src, bits), zero), mask);
+    let hi = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(hi_src, bits), zero), mask);
+    (lo, hi)
+}
+
+/// Q8_0 × activación int8.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q8_0(row: &[u8], x: &[f32], cols: usize) -> f32 {
+unsafe fn dot_q8_0_i8(row: &[u8], x: &[f32], cols: usize, q8: &[Q8x32]) -> f32 {
     let b = row.as_ptr();
-    let xp = x.as_ptr();
     let mut acc = _mm256_setzero_ps();
+    let mut tail = 0.0f32;
     let mut i = 0;
     let mut off = 0usize;
+    let mut blk = 0usize;
     while i + 32 <= cols {
-        let blk = b.add(off);
         let d = quant::f16_at_slice(row, off);
-        let mut a = _mm256_setzero_ps();
-        let mut j = 0;
-        while j < 32 {
-            let q8 = _mm_loadl_epi64(blk.add(2 + j) as *const __m128i);
-            let q = _mm256_cvtepi8_epi32(q8);
-            a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_loadu_ps(xp.add(i + j)), a);
-            j += 8;
-        }
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), a, acc);
+        let w = _mm256_loadu_si256(b.add(off + 2) as *const __m256i);
+        let xv = _mm256_loadu_si256(q8[blk].q.as_ptr() as *const __m256i);
+        let p = madd_i8_i8_32(w, xv);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * q8[blk].d), _mm256_cvtepi32_ps(p), acc);
         i += 32;
         off += 34;
+        blk += 1;
     }
-    let mut s = hsum(acc);
     while i < cols {
         let base = (i / 32) * 34;
         let d = quant::f16_at_slice(row, base);
         let q = *row.get_unchecked(base + 2 + (i % 32)) as i8;
-        s += d * q as f32 * *xp.add(i);
+        tail += d * q as f32 * *x.get_unchecked(i);
         i += 1;
     }
-    s
+    hsum(acc) + tail
 }
 
-/// Q5_0 y Q5_1 comparten el empaquetado de 5 bits. `add_m` indica que cada
-/// valor lleva el desplazamiento `+ m` (Q5_1) en vez de `- 16` (Q5_0).
+/// Q5_0/Q5_1 × activación int8. `block_bytes` 22 = Q5_0 (−16 por valor),
+/// 24 = Q5_1 (+m por bloque).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q5(row: &[u8], x: &[f32], cols: usize, block_bytes: usize, xsum: &[f32]) -> f32 {
+unsafe fn dot_q5_i8(row: &[u8], x: &[f32], cols: usize, block_bytes: usize, q8: &[Q8x32]) -> f32 {
     let b = row.as_ptr();
-    let xp = x.as_ptr();
     let add_m = block_bytes == 24;
-    let mut acc = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut corr = 0.0f32;
+    let mut tail = 0.0f32;
     let mut i = 0;
     let mut off = 0usize;
+    let mut blk = 0usize;
     while i + 32 <= cols {
-        let blk = b.add(off);
+        let blk_ptr = b.add(off);
         let d = quant::f16_at_slice(row, off);
         let m = if add_m {
             quant::f16_at_slice(row, off + 2)
         } else {
             0.0
         };
-        let qh_off = off + if add_m { 4 } else { 2 };
+        let qh_off = if add_m { 4 } else { 2 };
         let qh = u32::from_le_bytes([
-            *row.get_unchecked(qh_off),
-            *row.get_unchecked(qh_off + 1),
-            *row.get_unchecked(qh_off + 2),
-            *row.get_unchecked(qh_off + 3),
+            *row.get_unchecked(off + qh_off),
+            *row.get_unchecked(off + qh_off + 1),
+            *row.get_unchecked(off + qh_off + 2),
+            *row.get_unchecked(off + qh_off + 3),
         ]);
-        let qs_off = qh_off + 4;
-        let mut a = _mm256_setzero_ps();
-        let mut j = 0;
-        while j < 16 {
-            let bytes = _mm_loadl_epi64(b.add(qs_off + j) as *const __m128i);
-            let lo = _mm256_cvtepu8_epi32(_mm_and_si128(bytes, _mm_set1_epi8(0x0f)));
-            let hi =
-                _mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(bytes, 4), _mm_set1_epi8(0x0f)));
-            let shifts_lo = _mm256_setr_epi32(
-                j as i32,
-                j as i32 + 1,
-                j as i32 + 2,
-                j as i32 + 3,
-                j as i32 + 4,
-                j as i32 + 5,
-                j as i32 + 6,
-                j as i32 + 7,
-            );
-            let shifts_hi = _mm256_setr_epi32(
-                (j + 16) as i32,
-                (j + 17) as i32,
-                (j + 18) as i32,
-                (j + 19) as i32,
-                (j + 20) as i32,
-                (j + 21) as i32,
-                (j + 22) as i32,
-                (j + 23) as i32,
-            );
-            let qhv = _mm256_set1_epi32(qh as i32);
-            let hb_lo = _mm256_slli_epi32(
-                _mm256_and_si256(_mm256_srlv_epi32(qhv, shifts_lo), _mm256_set1_epi32(1)),
-                4,
-            );
-            let hb_hi = _mm256_slli_epi32(
-                _mm256_and_si256(_mm256_srlv_epi32(qhv, shifts_hi), _mm256_set1_epi32(1)),
-                4,
-            );
-            let (q_lo, q_hi) = if add_m {
-                (_mm256_or_si256(lo, hb_lo), _mm256_or_si256(hi, hb_hi))
-            } else {
-                (
-                    _mm256_sub_epi32(_mm256_or_si256(lo, hb_lo), _mm256_set1_epi32(16)),
-                    _mm256_sub_epi32(_mm256_or_si256(hi, hb_hi), _mm256_set1_epi32(16)),
-                )
-            };
-            a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q_lo), _mm256_loadu_ps(xp.add(i + j)), a);
-            a = _mm256_fmadd_ps(
-                _mm256_cvtepi32_ps(q_hi),
-                _mm256_loadu_ps(xp.add(i + 16 + j)),
-                a,
-            );
-            j += 8;
-        }
-        let sx = if add_m { xsum[i / 32] } else { 0.0 };
-        acc += d * hsum(a) + m * sx;
+        let qs = _mm_loadu_si128(blk_ptr.add(qh_off + 4) as *const __m128i);
+        let mask = _mm_set1_epi8(0x0f);
+        let lo = _mm_and_si128(qs, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16(qs, 4), mask);
+        let (hlo, hhi) = q5_high_bytes(qh);
+        let lo = _mm_or_si128(lo, hlo);
+        let hi = _mm_or_si128(hi, hhi);
+        let q = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        let xv = _mm256_loadu_si256(q8[blk].q.as_ptr() as *const __m256i);
+        let xd = q8[blk].d;
+        let bsum = q8[blk].bsum as f32;
+        acc = _mm256_fmadd_ps(
+            _mm256_set1_ps(d * xd),
+            _mm256_cvtepi32_ps(madd_u8_i8_32(q, xv)),
+            acc,
+        );
+        corr += if add_m {
+            m * xd * bsum
+        } else {
+            -16.0 * d * xd * bsum
+        };
         i += 32;
         off += block_bytes;
+        blk += 1;
     }
     // Cola escalar (columnas que no llenan un bloque de 32).
     while i < cols {
@@ -282,36 +321,38 @@ unsafe fn dot_q5(row: &[u8], x: &[f32], cols: usize, block_bytes: usize, xsum: &
         let half = within / 16;
         let idx = within % 16;
         let byte = *row.get_unchecked(qs_off + idx);
-        let q = if half == 0 {
+        let qv = if half == 0 {
             ((byte & 0x0f) as u32) | (((qh >> idx) & 1) << 4)
         } else {
             (((byte >> 4) as u32) | (((qh >> (idx + 16)) & 1) << 4))
         };
         let value = if add_m {
-            d * q as f32 + m
+            d * qv as f32 + m
         } else {
-            d * (q as i32 - 16) as f32
+            d * (qv as i32 - 16) as f32
         };
-        acc += value * *xp.add(i);
+        tail += value * *x.get_unchecked(i);
         i += 1;
     }
-    acc
+    hsum(acc) + corr + tail
 }
 
+/// Q4_K × activación int8. Mantiene la escala/min por sub-bloque de 32 y
+/// evalúa el mínimo con `bsum`, igual que el dot f32 pero sin conversiones.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q4k(row: &[u8], x: &[f32], cols: usize, xsum: &[f32]) -> f32 {
+unsafe fn dot_q4k_i8(row: &[u8], _x: &[f32], cols: usize, q8: &[Q8x32]) -> f32 {
     let b = row.as_ptr();
-    let xp = x.as_ptr();
-    let mut acc = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut corr = 0.0f32;
     let mut block = 0usize;
     let mut off = 0usize;
+    let mask = _mm256_set1_epi8(0x0f);
     while block * 256 < cols {
-        let blk = b.add(off);
         let d = quant::f16_at_slice(row, off);
         let dmin = quant::f16_at_slice(row, off + 2);
-        let scales = blk.add(4);
-        let qs = blk.add(16);
+        let scales = b.add(off + 4);
+        let qs = b.add(off + 16);
         let mut sc = [0u8; 8];
         let mut mn = [0u8; 8];
         for i in 0..4 {
@@ -327,45 +368,25 @@ unsafe fn dot_q4k(row: &[u8], x: &[f32], cols: usize, xsum: &[f32]) -> f32 {
             if start >= cols {
                 break;
             }
-            let n = (cols - start).min(32);
-            let qptr = qs.add((sb / 2) * 32);
-            let high = sb % 2 == 1;
-            let xp_sb = xp.add(start);
-            let scv = d * sc[sb] as f32;
-            let mv = dmin * mn[sb] as f32;
-            if n == 32 {
-                let mut a = _mm256_setzero_ps();
-                let mut j = 0;
-                while j < 32 {
-                    let bytes = _mm_loadl_epi64(qptr.add(j) as *const __m128i);
-                    let nib = if high {
-                        _mm_and_si128(_mm_srli_epi16(bytes, 4), _mm_set1_epi8(0x0f))
-                    } else {
-                        _mm_and_si128(bytes, _mm_set1_epi8(0x0f))
-                    };
-                    let q = _mm256_cvtepu8_epi32(nib);
-                    a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_loadu_ps(xp_sb.add(j)), a);
-                    j += 8;
-                }
-                acc += scv * hsum(a) - mv * xsum[block * 8 + sb];
+            let bytes = _mm256_loadu_si256(qs.add((sb / 2) * 32) as *const __m256i);
+            let nib = if sb % 2 == 1 {
+                _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask)
             } else {
-                let mut qx = 0.0f32;
-                for j in 0..n {
-                    let byte = *qptr.add(j % 32);
-                    let q = if high {
-                        (byte >> 4) as f32
-                    } else {
-                        (byte & 0x0f) as f32
-                    };
-                    qx += q * *xp_sb.add(j);
-                }
-                acc += scv * qx - mv * xsum[block * 8 + sb];
-            }
+                _mm256_and_si256(bytes, mask)
+            };
+            let qb = &q8[block * 8 + sb];
+            let xv = _mm256_loadu_si256(qb.q.as_ptr() as *const __m256i);
+            acc = _mm256_fmadd_ps(
+                _mm256_set1_ps(qb.d * d * sc[sb] as f32),
+                _mm256_cvtepi32_ps(madd_u8_i8_32(nib, xv)),
+                acc,
+            );
+            corr -= qb.d * dmin * mn[sb] as f32 * qb.bsum as f32;
         }
         block += 1;
         off += 144;
     }
-    acc
+    hsum(acc) + corr
 }
 
 /// Magnitud E2M1 para los 8 valores positivos del nibble (0..7). El bit 3
@@ -393,18 +414,20 @@ unsafe fn dot_mxfp4(row: &[u8], x: &[f32], cols: usize) -> f32 {
         let blk = b.add(off);
         let d = quant::e8m0_to_f32(*blk);
         let qs = blk.add(1);
-        let mut a = _mm256_setzero_ps();
+        // Dos acumuladores: la mitad baja y la alta no comparten cadena de FMA.
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
         let mut j = 0;
         while j < 16 {
             let bytes = _mm_loadl_epi64(qs.add(j) as *const __m128i);
             let lo = _mm256_cvtepu8_epi32(_mm_and_si128(bytes, _mm_set1_epi8(0x0f)));
             let hi =
                 _mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(bytes, 4), _mm_set1_epi8(0x0f)));
-            a = _mm256_fmadd_ps(mxfp4_values(lo), _mm256_loadu_ps(xp.add(i + j)), a);
-            a = _mm256_fmadd_ps(mxfp4_values(hi), _mm256_loadu_ps(xp.add(i + 16 + j)), a);
+            a0 = _mm256_fmadd_ps(mxfp4_values(lo), _mm256_loadu_ps(xp.add(i + j)), a0);
+            a1 = _mm256_fmadd_ps(mxfp4_values(hi), _mm256_loadu_ps(xp.add(i + 16 + j)), a1);
             j += 8;
         }
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), a, acc);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(a0, a1), acc);
         i += 32;
         off += 17;
     }
@@ -463,6 +486,28 @@ mod tests {
         out
     }
 
+    /// Referencia para los tipos con dot entero: pesos decuantizados por
+    /// `dequant_row` y la activación ya cuantizada (d*q). Aísla el kernel de
+    /// la pérdida propia de cuantizar la activación.
+    fn integer_reference(qt: QuantType, row: &[u8], x: &[f32], cols: usize) -> f32 {
+        let q8 = quantize_activation(x);
+        let bs = qt.block_size();
+        let bb = qt.block_bytes();
+        let mut s = 0.0f32;
+        for blk in 0..cols.div_ceil(bs) {
+            let mut w = vec![0.0f32; bs];
+            quant::dequant_block(qt, &row[blk * bb..(blk + 1) * bb], &mut w).unwrap();
+            let base = blk * bs;
+            let n = bs.min(cols - base);
+            for j in 0..n {
+                let i = base + j;
+                let b = &q8[i / 32];
+                s += w[j] * b.d * b.q[i % 32] as f32;
+            }
+        }
+        s
+    }
+
     #[test]
     fn avx2_matches_scalar_dequant() {
         if !available() {
@@ -485,10 +530,17 @@ mod tests {
                 let mut simd = vec![0.0f32; rows];
                 matvec_avx2(qt, &weights, rows, cols, &x, &mut simd).unwrap();
                 let rb = qt.row_bytes(cols).unwrap();
+                let integer = matches!(
+                    qt,
+                    QuantType::Q4K | QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0
+                );
                 for r in 0..rows {
-                    let scalar =
-                        quant::dequant_and_dot(qt, &weights[r * rb..(r + 1) * rb], &x, cols)
-                            .unwrap();
+                    let row = &weights[r * rb..(r + 1) * rb];
+                    let scalar = if integer {
+                        integer_reference(qt, row, &x, cols)
+                    } else {
+                        quant::dequant_and_dot(qt, row, &x, cols).unwrap()
+                    };
                     let diff = (simd[r] - scalar).abs();
                     assert!(
                         diff <= 1e-3 * scalar.abs().max(1.0),
@@ -499,6 +551,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// La cuantización de activación debe quedar cerca del vector original:
+    /// cota de error relativo por bloque (127 niveles).
+    #[test]
+    fn activation_quantization_is_close() {
+        let x: Vec<f32> = (0..257)
+            .map(|i| ((i as f32) * 0.37).sin() * 1.7 + 0.1)
+            .collect();
+        let q8 = quantize_activation(&x);
+        let mut worst = 0.0f32;
+        for i in 0..x.len() {
+            let b = &q8[i / 32];
+            let approx = b.d * b.q[i % 32] as f32;
+            let amax = x[i / 32 * 32..]
+                .iter()
+                .take(32)
+                .fold(0.0f32, |m, v| m.max(v.abs()));
+            let err = (approx - x[i]).abs() / amax.max(1e-6);
+            worst = worst.max(err);
+        }
+        assert!(worst < 0.01, "error relativo máximo {worst}");
     }
 
     #[test]

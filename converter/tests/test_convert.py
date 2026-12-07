@@ -9,7 +9,14 @@ import unittest
 
 from ukj_convert.container import open_subs, open_ukj
 from ukj_convert.convert import convert_gguf, split_ukj
-from ukj_convert.format import UkjError, parse_density, plan_subs, validate_header
+from ukj_convert.format import (
+    UkjError,
+    canonical_checksum,
+    parse_density,
+    plan_subs,
+    validate_header,
+)
+from ukj_convert.inspect import _check_worlds, inspect_ukj, verify_ukj
 from ukj_convert.gguf import GGUFReader
 from ukj_convert.subs import ensure_subs, extract_subs, subs_path_for, verify_subs
 
@@ -379,6 +386,101 @@ class TestSplit(Base):
             seen.update(t["name"] for t in part.header["tensors"])
         original = open_ukj(out)
         self.assertEqual(seen, {t["name"] for t in original.header["tensors"]})
+
+
+class TestWorlds(Base):
+    def _taxonomy(self, name: str, arch: str = "tiny") -> str:
+        path = os.path.join(self.tmp, f"{name}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": 1,
+                    "feature_dim": 64,
+                    "architecture": arch,
+                    "worlds": [
+                        {
+                            "id": "codigo",
+                            "label": "Código",
+                            "priority": 10,
+                            "examples": ["escribe una función", "tengo un bug"],
+                            "experts": [0, 1],
+                        },
+                        {
+                            "id": "cocina",
+                            "label": "Cocina",
+                            "examples": ["receta de tortilla", "cómo hago pan"],
+                            "experts": [2, 3],
+                        },
+                    ],
+                },
+                f,
+                ensure_ascii=False,
+            )
+        return path
+
+    def test_header_embeds_taxonomy_and_inspect_validates(self) -> None:
+        tax = self._taxonomy("tiny")
+        out = os.path.join(self.tmp, "tiny-worlds.ukj")
+        result = convert_gguf(self.gguf, out, density="p1_p", subs_dir=self.subs_dir,
+                              force=True, worlds=tax)
+        self.assertEqual(result["worlds_embedded"], 1)
+        self.assertEqual(result["worlds_ids"], ["tiny"])
+
+        ukj = open_ukj(out)
+        entries = ukj.header["worlds"]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["architecture"], "tiny")
+        self.assertEqual(entry["feature_dim"], 64)
+        self.assertEqual(entry["checksum"], canonical_checksum(entry["worlds"]))
+        self.assertEqual([w["id"] for w in entry["worlds"]], ["codigo", "cocina"])
+
+        info = inspect_ukj(out)
+        self.assertEqual(info["worlds_count"], 1)
+        self.assertTrue(info["checks"]["worlds"])
+        self.assertTrue(verify_ukj(out)["ok"])
+
+    def test_worlds_dir_embeds_all(self) -> None:
+        directory = os.path.join(self.tmp, "worlds")
+        os.makedirs(directory)
+        self._taxonomy("tiny")
+        shutil.move(os.path.join(self.tmp, "tiny.json"), os.path.join(directory, "tiny.json"))
+        with open(os.path.join(directory, "otro.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": 1,
+                    "feature_dim": 128,
+                    "architecture": "otro",
+                    "worlds": [
+                        {"id": "a", "examples": ["uno"]},
+                        {"id": "b", "examples": ["dos"]},
+                    ],
+                },
+                f,
+            )
+        out = os.path.join(self.tmp, "tiny-dir.ukj")
+        result = convert_gguf(self.gguf, out, density="p1_p", subs_dir=self.subs_dir,
+                              force=True, worlds_dir=directory)
+        self.assertEqual(result["worlds_ids"], ["otro", "tiny"])
+
+    def test_tampered_embedded_checksum_fails_validation(self) -> None:
+        tax = self._taxonomy("tiny")
+        out = os.path.join(self.tmp, "tiny-tamper.ukj")
+        convert_gguf(self.gguf, out, density="p1_p", subs_dir=self.subs_dir,
+                     force=True, worlds=tax)
+        header = open_ukj(out).header
+        header["worlds"][0]["checksum"] = "sha256:" + "0" * 64
+        worlds, ok = _check_worlds(header)
+        self.assertFalse(ok)
+        self.assertFalse(worlds[0]["checksum_ok"])
+
+    def test_invalid_taxonomy_is_rejected(self) -> None:
+        bad = os.path.join(self.tmp, "bad.json")
+        with open(bad, "w", encoding="utf-8") as f:
+            json.dump({"architecture": "tiny", "worlds": [{"id": "solo"}]}, f)
+        with self.assertRaises(UkjError):
+            convert_gguf(self.gguf, os.path.join(self.tmp, "bad.ukj"), density="p1_p",
+                         subs_dir=self.subs_dir, force=True, worlds=bad)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
             subs_dir=args.subs_dir,
             force=args.force,
             continue_irregular=args.continue_irregular,
+            worlds=args.worlds,
+            worlds_dir=args.worlds_dir,
             log=log,
         )
     except (UkjError, ValueError, OSError) as exc:
@@ -171,6 +173,14 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--model-id", help="id del modelo (por defecto, nombre del GGUF)")
     c.add_argument("--no-subs", action="store_true", help="no materializar .subs")
     c.add_argument("--subs-dir", help="raíz de modelos de Cabrita (~/.cabrita/models)")
+    c.add_argument(
+        "--worlds",
+        help="taxonomía de mundos a embeber en la cabecera (un .json)",
+    )
+    c.add_argument(
+        "--worlds-dir",
+        help="directorio de taxonomías *.json a embeber (p. ej. worlds/)",
+    )
     c.add_argument("--force", action="store_true", help="sobrescribir la salida")
     c.add_argument(
         "--continue-irregular",

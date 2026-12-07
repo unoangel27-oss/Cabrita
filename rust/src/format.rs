@@ -36,6 +36,98 @@ pub struct Header {
     pub operators: Vec<serde_json::Value>,
     pub densities: Densities,
     pub tensors: Vec<Tensor>,
+    /// Taxonomías de mundos embebidas (una por arquitectura). Un contenedor
+    /// antiguo no las trae y el runtime cae al `worlds/<arch>.json` externo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worlds: Vec<EmbeddedWorlds>,
+}
+
+/// Taxonomía de mundos guardada dentro de la cabecera.
+///
+/// `worlds` es el array que consume el router y `checksum` su huella
+/// canónica (`sha256:<hex>`), para detectar cabeceras manipuladas o
+/// convertidas con otro archivo de mundos.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbeddedWorlds {
+    pub id: String,
+    pub architecture: String,
+    pub feature_dim: usize,
+    #[serde(default = "embedded_worlds_version")]
+    pub version: u32,
+    pub worlds: serde_json::Value,
+    pub checksum: String,
+}
+
+fn embedded_worlds_version() -> u32 {
+    1
+}
+
+/// JSON canónico: claves ordenadas, sin espacios y sin decimales (los
+/// enteros se escriben tal cual). Lo usan el conversor (Python) y el
+/// verificador (Rust) para que la huella coincida en ambos lados.
+pub fn canonical_json(value: &serde_json::Value) -> crate::error::Result<String> {
+    let mut out = String::new();
+    write_canonical(value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical(value: &serde_json::Value, out: &mut String) -> crate::error::Result<()> {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else {
+                let f = n.as_f64().unwrap_or(0.0);
+                if !f.is_finite() || f.fract() != 0.0 {
+                    return Err(crate::error::Error::new(
+                        "el checksum canónico no admite números decimales; usa enteros",
+                    ));
+                }
+                out.push_str(&(f as i64).to_string());
+            }
+        }
+        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                write_canonical(&map[*key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// `sha256:<hex>` del JSON canónico de `value`.
+pub fn canonical_checksum(value: &serde_json::Value) -> crate::error::Result<String> {
+    use sha2::{Digest, Sha256};
+    let text = canonical_json(value)?;
+    Ok(format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(text.as_bytes()))
+    ))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -338,4 +430,74 @@ pub fn validate_header(header: &Header, payload_len: u64) -> Result<()> {
     }
     parse_density(&header.densities.default)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_worlds() -> serde_json::Value {
+        json!([{
+            "id": "codigo",
+            "label": "Código",
+            "priority": 10,
+            "provisional": false,
+            "examples": ["escribe una función"],
+            "routes": [],
+            "experts": [0, 1],
+            "experts_by_layer": [[0], [1]]
+        }])
+    }
+
+    /// La huella debe coincidir byte a byte con `canonical_checksum` de
+    /// `converter/ukj_convert/format.py`; si cambia, los `.ukj` convertidos
+    /// dejan de verificar. Valor fijado con esa implementación.
+    #[test]
+    fn canonical_checksum_matches_converter() {
+        let checksum = canonical_checksum(&sample_worlds()).unwrap();
+        assert_eq!(
+            checksum,
+            "sha256:1431b00130ec69a5a2fdf463740323428a839cf02413c20ccbdbef9546c853b5"
+        );
+    }
+
+    #[test]
+    fn embedded_worlds_roundtrip() {
+        let worlds = sample_worlds();
+        let e = EmbeddedWorlds {
+            id: "gpt-oss".into(),
+            architecture: "gpt-oss".into(),
+            feature_dim: 1024,
+            version: 1,
+            checksum: canonical_checksum(&worlds).unwrap(),
+            worlds,
+        };
+        let text = serde_json::to_string(&e).unwrap();
+        let back: EmbeddedWorlds = serde_json::from_str(&text).unwrap();
+        assert_eq!(e, back);
+    }
+
+    /// Una cabecera antigua (sin `worlds`) sigue deserializando y deja el
+    /// vector vacío, que es lo que espera el runtime.
+    #[test]
+    fn header_without_worlds_deserializes_empty() {
+        let minimal = json!({
+            "format": "UKJ",
+            "version": 1,
+            "created_at": "2026-01-01T00:00:00Z",
+            "generator": "test",
+            "layout": {"header": "json-utf8"},
+            "model": {"id": "m", "name": "m", "architecture": "gpt-oss",
+                      "quantization": "q4_k_s", "tensor_count": 1,
+                      "parameter_count": 1, "metadata_sha256": "00"},
+            "payload": {"length": 64, "alignment": 64, "sha256": "00"},
+            "routes": [],
+            "operators": [],
+            "densities": {"default": "p1_p"},
+            "tensors": []
+        });
+        let h: Header = serde_json::from_value(minimal).unwrap();
+        assert!(h.worlds.is_empty());
+    }
 }

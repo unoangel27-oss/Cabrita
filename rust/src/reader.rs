@@ -37,7 +37,8 @@ impl UkjFile {
         let (offset, total) = self.reconstruct_continued(tensor_name)?;
         let mut out = vec![0u8; total as usize];
         let mut f = self.container.open_file()?;
-        self.container.copy_range_with(&mut f, offset, total, &mut Cursor::new(&mut out[..]))?;
+        self.container
+            .copy_range_with(&mut f, offset, total, &mut Cursor::new(&mut out[..]))?;
         Ok(out)
     }
 

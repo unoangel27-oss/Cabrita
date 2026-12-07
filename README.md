@@ -66,16 +66,18 @@ channel.
   --max-tokens 32 --ctx 512 --no-memory --no-stream
 ```
 
-Measured on this machine (CPU, `p1_p` baseline): **1.02–1.10 tok/s** decode and
-**1.24 GB** peak RSS for an 11 GB model, because each block's experts are
-released with `MADV_DONTNEED` after use. Prefill is sequential (no batching):
-**~70 s** for a 71-token harmony prompt.
+Measured on this machine (CPU, `p8_p`): **5.95–6.03 tok/s** decode with
+**5.2 GB** peak RSS (4.17 tok/s streaming with 1.16 GB) after the quantized
+AVX2 GEMV kernels and the bounded LRU expert cache; prefill is still sequential
+(no batching), **~11 s** for a 71-token harmony prompt. Perplexity matches
+llama.cpp within 0.04 % when both score the same window (`--skip-first ctx/2`).
 
 Limits: the model declares a 131072-token context but only 512 tokens were
 exercised; Vulkan rejects the GGUF types gpt-oss uses (Q5_0, Q5_1, Q8_0, Q4_K,
-MXFP4) and falls back to the CPU path. World taxonomies are per architecture
-(`worlds/olmoe.json`, `worlds/gpt-oss.json`); without its own taxonomy,
-gpt-oss runs with the full model instead of borrowing the OLMoE one.
+MXFP4) and falls back to the CPU path. World taxonomies can be embedded in the
+container (`convert --worlds`/`--worlds-dir`), so a `.ukj` carries its own
+`worlds` array; without one, gpt-oss runs with the full model instead of
+borrowing the OLMoE taxonomy.
 
 ### Router
 
@@ -124,6 +126,10 @@ deleting `.subs`. Operator logs default to `<model>.ops.jsonl`.
 ```bash
 ./target/release/cabrita eval perplexity ../out/model-p1_p.ukj \
   --text ../benchmarks/corpus.txt --ctx 512 --json
+
+# comparable with llama-perplexity (it skips the first ctx/2 positions)
+./target/release/cabrita eval perplexity ../out/model-p8_p.ukj \
+  --ids /tmp/corpus-ids.json --ctx 512 --skip-first 256 --json
 ./target/release/cabrita eval qa ../out/model-p1_p.ukj \
   --data ../benchmarks/qa.jsonl --ctx 512 --json
 
@@ -224,7 +230,7 @@ cd converter && PYTHONPATH=. python3 -m unittest discover -s tests -t .
 cd ../rust && cargo test
 ```
 
-Current result: **29 Python tests** and **64 Rust tests** (39 library + 3 CLI +
+Current result: **33 Python tests** and **75 Rust tests** (49 library + 4 CLI +
 22 integration) green. The Rust engine matches an independent NumPy OLMoE
 reference: `max_abs_diff=2.7e-5` on the logits. The Vulkan self-test compares
 F32/F16/Q2_K/Q3_K/Q6_K against CPU with a maximum relative difference of

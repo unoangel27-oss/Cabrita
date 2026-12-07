@@ -184,10 +184,9 @@ impl Container {
         len: u64,
         out: &mut W,
     ) -> Result<()> {
-        let abs_offset = self
-            .payload_offset
-            .checked_add(offset)
-            .ok_or_else(|| Error::new("desbordamiento de offset: payload_offset + offset overflowa u64"))?;
+        let abs_offset = self.payload_offset.checked_add(offset).ok_or_else(|| {
+            Error::new("desbordamiento de offset: payload_offset + offset overflowa u64")
+        })?;
         f.seek(SeekFrom::Start(abs_offset))?;
         let mut remaining = len;
         let mut buf = vec![0u8; BUF];

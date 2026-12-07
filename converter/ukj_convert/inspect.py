@@ -6,6 +6,7 @@ import os
 from typing import Any, Dict, Optional
 
 from .container import open_ukj
+from .format import canonical_checksum
 
 
 def _fmt_bytes(n: int) -> str:
@@ -16,6 +17,57 @@ def _fmt_bytes(n: int) -> str:
             return f"{value:.2f} {u}" if u != "B" else f"{int(value)} B"
         value /= 1024
     return f"{n} B"
+
+
+def _check_worlds(header: Dict[str, Any]) -> tuple[list[Dict[str, Any]], bool]:
+    """Valida las taxonomías embebidas: huella canónica, arquitectura y forma.
+
+    Devuelve el resumen por taxonomía y si todas son válidas. Una cabecera
+    antigua sin `worlds` es válida (lista vacía, ok=True).
+    """
+    entries = header.get("worlds") or []
+    if not isinstance(entries, list):
+        return [], False
+    out: list[Dict[str, Any]] = []
+    ok = True
+    for e in entries:
+        if not isinstance(e, dict):
+            ok = False
+            continue
+        worlds = e.get("worlds")
+        checksum_ok = isinstance(worlds, list) and canonical_checksum(worlds) == e.get("checksum")
+        ids: list[str] = []
+        unique = True
+        if isinstance(worlds, list):
+            for w in worlds:
+                wid = w.get("id") if isinstance(w, dict) else None
+                if not wid or wid in ids:
+                    unique = False
+                    continue
+                ids.append(wid)
+        shape_ok = (
+            isinstance(e.get("architecture"), str)
+            and bool(e.get("architecture"))
+            and isinstance(e.get("feature_dim"), int)
+            and 32 <= e["feature_dim"] <= 65536
+            and isinstance(worlds, list)
+            and len(worlds) >= 2
+            and unique
+        )
+        ok = ok and checksum_ok and shape_ok
+        out.append(
+            {
+                "id": e.get("id"),
+                "architecture": e.get("architecture"),
+                "feature_dim": e.get("feature_dim"),
+                "worlds_count": len(worlds) if isinstance(worlds, list) else 0,
+                "worlds_ids": ids,
+                "checksum": e.get("checksum"),
+                "checksum_ok": checksum_ok,
+                "shape_ok": shape_ok,
+            }
+        )
+    return out, ok
 
 
 def inspect_ukj(
@@ -32,6 +84,7 @@ def inspect_ukj(
     ops = header["operators"]
     densities = header.get("densities") or {}
     nsubs = sum(len(t["subs"]) for t in tensors)
+    worlds, worlds_ok = _check_worlds(header)
     result: Dict[str, Any] = {
         "ok": True,
         "path": ukj.path,
@@ -49,6 +102,8 @@ def inspect_ukj(
         "subparameter_count": nsubs,
         "default_density": densities.get("default"),
         "operators": [op.get("name") for op in ops],
+        "worlds_count": len(worlds),
+        "worlds": worlds,
         "payload_bytes": ukj.payload_len,
         "payload_sha256": ukj.payload_sha256,
         "header_sha256": ukj.header_sha256,
@@ -58,6 +113,7 @@ def inspect_ukj(
             "header_sha256": True,
             "trailer": True,
             "payload_sha256": bool(deep),
+            "worlds": worlds_ok,
         },
         "tensors": tensors,
         "routes": routes,
@@ -76,8 +132,9 @@ def verify_ukj(
     subs_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     ukj = open_ukj(path, verify_payload=deep, verify_trailer=True)
+    worlds, worlds_ok = _check_worlds(ukj.header)
     result: Dict[str, Any] = {
-        "ok": True,
+        "ok": worlds_ok,
         "path": ukj.path,
         "model_id": ukj.header["model"]["id"],
         "tensor_count": len(ukj.header["tensors"]),
@@ -93,9 +150,13 @@ def verify_ukj(
             "densities": True,
             "trailer": True,
             "payload_sha256": bool(deep),
+            "worlds": worlds_ok,
         },
-        "message": "contenedor UKJ válido",
+        "worlds": worlds,
+        "message": "contenedor UKJ válido" if worlds_ok else "taxonomías embebidas no válidas",
     }
+    if not result["ok"]:
+        return result
     if check_subs:
         from .subs import verify_subs
 
@@ -125,6 +186,12 @@ def format_summary(info: Dict[str, Any], show_tensors: bool = False) -> str:
         f"{', '.join(info['operators'])} · densidad: {info['default_density']} · "
         f"subparámetros: {info['subparameter_count']:,}"
     )
+    worlds = info.get("worlds") or []
+    if worlds:
+        lines.append(
+            "mundos embebidos: "
+            + ", ".join(f"{w['id']} ({w['architecture']})" for w in worlds)
+        )
     if show_tensors:
         lines.append("")
         lines.append(

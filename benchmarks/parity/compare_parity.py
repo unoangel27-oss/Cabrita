@@ -62,7 +62,7 @@ def wait_health(port: int, proc: subprocess.Popen, deadline: float = 180.0) -> N
     raise RuntimeError("llama-server no respondió en el tiempo previsto")
 
 
-def llama_top(port: int, prefix: str, top_k: int) -> list[dict]:
+def llama_top(port: int, prefix, top_k: int) -> list[dict]:
     out = post(
         port,
         "/completion",
@@ -97,17 +97,29 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--log", default="/tmp/opencode/parity-llama-server.log")
     ap.add_argument(
+        "--ids-file",
+        help="JSON con los ids exactos (misma secuencia en ambos motores, sin detokenizar)",
+    )
+    ap.add_argument(
         "--cabrita-json",
         help="reutiliza una salida JSON ya calculada de `cabrita parity --json`",
     )
     args = ap.parse_args()
 
-    text = open(args.text, encoding="utf-8").read()
-    # Primer párrafo: suficiente para los sondeos y barato de prefillar.
-    text = text.strip().split("\n\n")[0].strip()
-    if not text:
-        print("error: texto vacío", file=sys.stderr)
-        return 2
+    seq_ids = None
+    if args.ids_file:
+        seq_ids = json.load(open(args.ids_file))
+        if len(seq_ids) < 2:
+            print("error: secuencia de ids demasiado corta", file=sys.stderr)
+            return 2
+        text = ""
+    else:
+        text = open(args.text, encoding="utf-8").read()
+        # Primer párrafo: suficiente para los sondeos y barato de prefillar.
+        text = text.strip().split("\n\n")[0].strip()
+        if not text:
+            print("error: texto vacío", file=sys.stderr)
+            return 2
 
     t0 = time.time()
     if args.cabrita_json:
@@ -115,13 +127,13 @@ def main() -> int:
         cabrita_s = 0.0
         print(f"cabrita: {args.cabrita_json} (reutilizado)")
     else:
+      prompt_args = ["--ids", args.ids_file] if seq_ids is not None else ["--text", text]
       run = subprocess.run(
         [
             args.cabrita,
             "parity",
             args.ukj,
-            "--text",
-            text,
+            *prompt_args,
             "--ctx",
             str(args.ctx),
             "--top-k",
@@ -168,9 +180,14 @@ def main() -> int:
     try:
         wait_health(args.port, server)
         print("llama-server listo")
-        tok = post(args.port, "/tokenize", {"content": text})
-        ids = tok.get("tokens") or []
-        tokenizer_ok = ids == mine["prompt_tokens"]
+        if seq_ids is not None:
+            ids = list(seq_ids)
+            tokenizer_ok = ids == mine["prompt_tokens"]
+            print(f"tokenizador: secuencia de ids exacta ({len(ids)} ids)")
+        else:
+            tok = post(args.port, "/tokenize", {"content": text})
+            ids = tok.get("tokens") or []
+            tokenizer_ok = ids == mine["prompt_tokens"]
         print(
             f"tokenizador: {len(ids)} ids de llama.cpp vs {len(mine['prompt_tokens'])} de Cabrita"
             f" → {'idénticos' if tokenizer_ok else 'DIFIEREN'}"
@@ -185,7 +202,9 @@ def main() -> int:
         for pos in mine["positions"]:
             p = pos["position"]
             target = pos.get("target")
-            if target is None:
+            if seq_ids is not None:
+                prefix = ids[: p + 1] if target is not None else ids
+            elif target is None:
                 # La última posición del prompt no tiene maestro: se compara
                 # el argmax de llama.cpp con el de Cabrita de todos modos.
                 prefix = text

@@ -71,6 +71,52 @@ def density_code(p: int) -> str:
     return f"p{p}_p"
 
 
+def canonical_json(obj: Any) -> str:
+    """JSON canónico compartido con el verificador Rust.
+
+    Claves ordenadas, sin espacios y UTF-8 sin escapar. La huella de las
+    taxonomías embebidas se calcula sobre este texto, así que el conversor
+    (Python) y `inspect`/`verify` (Rust) deben producirlo byte a byte igual.
+    """
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def canonical_checksum(obj: Any) -> str:
+    return "sha256:" + hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
+
+
+def build_embedded_worlds(taxonomy: Dict[str, Any], tax_id: str) -> Dict[str, Any]:
+    """Empaqueta una taxonomía para la cabecera del `.ukj`."""
+    if not isinstance(taxonomy, dict):
+        raise UkjError("la taxonomía de mundos no es un objeto JSON")
+    worlds = taxonomy.get("worlds")
+    if not isinstance(worlds, list) or len(worlds) < 2:
+        raise UkjError(f"la taxonomía {tax_id} necesita al menos dos mundos")
+    arch = taxonomy.get("architecture")
+    if not arch or not isinstance(arch, str):
+        raise UkjError(f"la taxonomía {tax_id} no declara architecture")
+    try:
+        feature_dim = int(taxonomy.get("feature_dim", 512))
+    except (TypeError, ValueError) as exc:
+        raise UkjError(f"la taxonomía {tax_id} tiene feature_dim inválido") from exc
+    if not 32 <= feature_dim <= 65536:
+        raise UkjError(f"la taxonomía {tax_id} tiene feature_dim fuera de rango")
+    seen = set()
+    for w in worlds:
+        wid = w.get("id") if isinstance(w, dict) else None
+        if not wid or not isinstance(wid, str) or wid in seen:
+            raise UkjError(f"la taxonomía {tax_id} tiene un mundo inválido o duplicado")
+        seen.add(wid)
+    return {
+        "id": tax_id,
+        "architecture": arch,
+        "feature_dim": feature_dim,
+        "version": int(taxonomy.get("version", 1)),
+        "worlds": worlds,
+        "checksum": canonical_checksum(worlds),
+    }
+
+
 def json_bytes(obj: Any) -> bytes:
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False

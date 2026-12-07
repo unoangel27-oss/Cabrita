@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 
 use cabrita::chat::{ChatSession, GenOptions, TurnMetrics};
-use cabrita::eval::{greedy, perplexity_tokens, qa, token_probs, QaItem};
+use cabrita::eval::{
+    greedy, perplexity_tokens_window, qa, token_probs, token_probs_tokens, QaItem,
+};
 use cabrita::memory;
 use cabrita::model::{rss_bytes, OlmoeModel};
 use cabrita::operators::{read_log, OperatorConfig, OperatorEvent, SessionLog, TicsTracker};
@@ -82,8 +84,11 @@ struct ParityArgs {
     /// Modelo .ukj
     file: PathBuf,
     /// Texto exacto que se procesa (sin plantilla de chat)
-    #[arg(long)]
-    text: String,
+    #[arg(long, required_unless_present = "ids")]
+    text: Option<String>,
+    /// JSON con los ids exactos que se procesan (misma tokenización que el maestro)
+    #[arg(long, conflicts_with = "text")]
+    ids: Option<PathBuf>,
     #[arg(long, default_value_t = 512)]
     ctx: usize,
     /// Tokens candidatos por posición
@@ -477,6 +482,9 @@ enum EvalCommand {
         text_bytes: usize,
         #[arg(long, default_value_t = 512)]
         ctx: usize,
+        /// No puntúa las primeras N posiciones de cada trozo (llama-perplexity usa ctx/2)
+        #[arg(long, default_value_t = 0)]
+        skip_first: usize,
         /// Omite la verificación SHA-256 al abrir
         #[arg(long)]
         no_verify_payload: bool,
@@ -925,6 +933,33 @@ impl LiveMeter {
     }
 }
 
+/// Taxonomía efectiva: `--worlds` manda; si no, la copia embebida en el
+/// `.ukj` para esa arquitectura; si tampoco, `worlds/<arch>.json`.
+fn resolve_taxonomy(
+    explicit: Option<&Path>,
+    embedded: &[cabrita::format::EmbeddedWorlds],
+    arch: &str,
+) -> Result<WorldTaxonomy, String> {
+    let taxonomy = if let Some(p) = explicit {
+        WorldTaxonomy::load(p).map_err(|e| e.to_string())?
+    } else if let Some(e) = embedded.iter().find(|e| {
+        WorldTaxonomy::normalized_architecture(&e.architecture)
+            == WorldTaxonomy::normalized_architecture(arch)
+    }) {
+        WorldTaxonomy::from_embedded(e).map_err(|err| format!("{}: {err}", e.id))?
+    } else {
+        let path = find_taxonomy_path(None, arch)?;
+        WorldTaxonomy::load(&path).map_err(|e| e.to_string())?
+    };
+    if !taxonomy.belongs_to(arch) {
+        return Err(format!(
+            "la taxonomía declara la arquitectura '{}' y el modelo es '{arch}'",
+            taxonomy.architecture.as_deref().unwrap_or("?")
+        ));
+    }
+    Ok(taxonomy)
+}
+
 /// Ruta de la taxonomía de mundos para una arquitectura.
 ///
 /// Sin `--worlds`, busca `worlds/<arquitectura>.json` en el directorio actual
@@ -968,51 +1003,53 @@ impl ChatRouter {
     /// completo, sin aviso ni máscara de expertos.
     fn load(
         explicit: Option<&Path>,
+        embedded: &[cabrita::format::EmbeddedWorlds],
         arch: &str,
         layers: usize,
         experts: usize,
     ) -> Result<Option<Self>, String> {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("no se puede leer el directorio actual: {e}"))?;
-        Self::load_in(&cwd, explicit, arch, layers, experts)
+        Self::load_in(&cwd, explicit, embedded, arch, layers, experts)
     }
 
     fn load_in(
         base: &Path,
         explicit: Option<&Path>,
+        embedded: &[cabrita::format::EmbeddedWorlds],
         arch: &str,
         layers: usize,
         experts: usize,
     ) -> Result<Option<Self>, String> {
-        let path = match explicit {
-            Some(p) => p.to_path_buf(),
-            None => match find_taxonomy_in(base, arch) {
-                Some(p) => p,
-                None => {
-                    // OLMoE conserva el aviso histórico; el resto de
-                    // arquitecturas arranca en silencio con el modelo completo.
-                    if WorldTaxonomy::normalized_architecture(arch) == "olmoe" {
-                        return Err(format!(
-                            "no se encontró worlds/{arch}.json; pasa --worlds o usa --world"
-                        ));
-                    }
-                    return Ok(None);
-                }
-            },
-        };
-        let taxonomy = WorldTaxonomy::load(&path).map_err(|e| e.to_string())?;
-        if !taxonomy.belongs_to(arch) {
-            return Err(format!(
-                "la taxonomía {} declara la arquitectura '{}' y el modelo es '{arch}'",
-                path.display(),
-                taxonomy.architecture.as_deref().unwrap_or("?")
-            ));
+        let embedded_hit = explicit.is_none()
+            && embedded.iter().any(|e| {
+                WorldTaxonomy::normalized_architecture(&e.architecture)
+                    == WorldTaxonomy::normalized_architecture(arch)
+            });
+        let has_external = explicit.is_some() || find_taxonomy_in(base, arch).is_some();
+        if !embedded_hit && !has_external {
+            // OLMoE conserva el aviso histórico; el resto de arquitecturas
+            // arranca en silencio con el modelo completo.
+            if WorldTaxonomy::normalized_architecture(arch) == "olmoe" {
+                return Err(format!(
+                    "no se encontró worlds/{arch}.json; pasa --worlds o usa --world"
+                ));
+            }
+            return Ok(None);
         }
+        let taxonomy = if let Some(p) = explicit {
+            WorldTaxonomy::load(p).map_err(|e| e.to_string())?
+        } else if embedded_hit {
+            resolve_taxonomy(None, embedded, arch)?
+        } else {
+            let path = find_taxonomy_in(base, arch)
+                .ok_or_else(|| format!("no se encontró worlds/{arch}.json"))?;
+            WorldTaxonomy::load(&path).map_err(|e| e.to_string())?
+        };
         for spec in &taxonomy.worlds {
             if !spec.experts_by_layer.is_empty() && spec.experts_by_layer.len() != layers {
                 return Err(format!(
-                    "taxonomía {} incompatible con el modelo: el mundo '{}' declara {} capas y el modelo tiene {layers}",
-                    path.display(),
+                    "taxonomía incompatible con el modelo: el mundo '{}' declara {} capas y el modelo tiene {layers}",
                     spec.id,
                     spec.experts_by_layer.len()
                 ));
@@ -1024,8 +1061,7 @@ impl ChatRouter {
                 .find(|&&e| e as usize >= experts);
             if let Some(&e) = bad_expert {
                 return Err(format!(
-                    "taxonomía {} incompatible con el modelo: el mundo '{}' referencia el experto {e} y el modelo tiene {experts}",
-                    path.display(),
+                    "taxonomía incompatible con el modelo: el mundo '{}' referencia el experto {e} y el modelo tiene {experts}",
                     spec.id
                 ));
             }
@@ -1162,18 +1198,11 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
         }
         eprintln!("máscara: 64 expertos por capa");
     } else if !args.world.is_empty() {
-        let taxonomy = match find_taxonomy_path(args.worlds.as_deref(), arch)
-            .and_then(|path| WorldTaxonomy::load(&path).map_err(|e| e.to_string()))
-            .and_then(|t| {
-                if t.belongs_to(arch) {
-                    Ok(t)
-                } else {
-                    Err(format!(
-                        "la taxonomía declara la arquitectura '{}' y el modelo es '{arch}'",
-                        t.architecture.as_deref().unwrap_or("?")
-                    ))
-                }
-            }) {
+        let taxonomy = match resolve_taxonomy(
+            args.worlds.as_deref(),
+            &session.model.ukj.header.worlds,
+            arch,
+        ) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1213,6 +1242,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
     } else {
         match ChatRouter::load(
             args.worlds.as_deref(),
+            &session.model.ukj.header.worlds,
             arch,
             session.model.config().layers,
             session.model.config().experts,
@@ -1814,16 +1844,22 @@ fn cmd_parity(args: ParityArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let report = if args.max_tokens > 0 {
-        greedy(
-            &mut model,
-            &args.text,
-            args.ctx,
-            args.top_k,
-            args.max_tokens,
-        )
-    } else {
-        token_probs(&mut model, &args.text, args.ctx, args.top_k, args.positions)
+    let text = args.text.clone().unwrap_or_default();
+    let report = match (&args.ids, args.max_tokens) {
+        (Some(path), _) => std::fs::read_to_string(path)
+            .map_err(|e| {
+                cabrita::error::Error::new(format!("no se puede leer {}: {e}", path.display()))
+            })
+            .and_then(|raw| {
+                serde_json::from_str::<Vec<u32>>(&raw).map_err(|e| {
+                    cabrita::error::Error::new(format!("ids inválidos en {}: {e}", path.display()))
+                })
+            })
+            .and_then(|ids| {
+                token_probs_tokens(&mut model, ids, args.ctx, args.top_k, args.positions, "")
+            }),
+        (None, n) if n > 0 => greedy(&mut model, &text, args.ctx, args.top_k, n),
+        (None, _) => token_probs(&mut model, &text, args.ctx, args.top_k, args.positions),
     };
     let report = match report {
         Ok(r) => r,
@@ -1876,6 +1912,7 @@ fn cmd_eval(args: EvalArgs) -> ExitCode {
             ids,
             text_bytes,
             ctx,
+            skip_first,
             no_verify_payload,
             json,
         } => {
@@ -1896,7 +1933,7 @@ fn cmd_eval(args: EvalArgs) -> ExitCode {
                             text_bytes
                         };
                         let tokens = model.tokenizer.encode(&corpus);
-                        perplexity_tokens(&mut model, &tokens, ctx, bytes)
+                        perplexity_tokens_window(&mut model, &tokens, ctx, skip_first, bytes)
                     }
                     Err(e) => {
                         eprintln!("error: no se puede leer {}: {e}", text.display());
@@ -1905,7 +1942,9 @@ fn cmd_eval(args: EvalArgs) -> ExitCode {
                 },
                 (None, Some(ids_path)) => match std::fs::read_to_string(ids_path) {
                     Ok(raw) => match serde_json::from_str::<Vec<u32>>(&raw) {
-                        Ok(tokens) => perplexity_tokens(&mut model, &tokens, ctx, text_bytes),
+                        Ok(tokens) => perplexity_tokens_window(
+                            &mut model, &tokens, ctx, skip_first, text_bytes,
+                        ),
                         Err(e) => {
                             eprintln!("error: ids inválidos en {}: {e}", ids_path.display());
                             return ExitCode::from(2);
@@ -1930,6 +1969,15 @@ fn cmd_eval(args: EvalArgs) -> ExitCode {
                             "perplejidad: {:.4} · {} tokens · densidad {} · {}",
                             report.perplexity, report.tokens, report.density, report.model
                         );
+                        if !report.chunk_ppl.is_empty() {
+                            let partes: Vec<String> = report
+                                .chunk_ppl
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| format!("[{}]{p:.4}", i + 1))
+                                .collect();
+                            println!("por trozo: {}", partes.join(" "));
+                        }
                     }
                     ExitCode::SUCCESS
                 }
@@ -2457,7 +2505,7 @@ mod tests {
         std::fs::write(dir.join("worlds/olmoe.json"), taxonomy_json("olmoe", 16)).unwrap();
 
         assert!(find_taxonomy_in(&dir, "gpt-oss").is_none());
-        let router = ChatRouter::load_in(&dir, None, "gpt-oss", 24, 32).unwrap();
+        let router = ChatRouter::load_in(&dir, None, &[], "gpt-oss", 24, 32).unwrap();
         assert!(router.is_none(), "gpt-oss no debe usar la taxonomía OLMoE");
 
         // OLMoE sí encuentra la suya.
@@ -2472,7 +2520,7 @@ mod tests {
         let olmoe = dir.join("worlds/olmoe.json");
         std::fs::write(&olmoe, taxonomy_json("olmoe", 16)).unwrap();
 
-        let err = match ChatRouter::load_in(&dir, Some(&olmoe), "gpt-oss", 24, 32) {
+        let err = match ChatRouter::load_in(&dir, Some(&olmoe), &[], "gpt-oss", 24, 32) {
             Err(e) => e,
             Ok(_) => panic!("una taxonomía OLMoE no debe aceptarse para gpt-oss"),
         };
@@ -2480,6 +2528,42 @@ mod tests {
             err.contains("arquitectura") || err.contains("capas"),
             "mensaje inesperado: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// La taxonomía embebida manda sobre `worlds/<arch>.json`: mismo modelo,
+    /// distinto fichero externo, y debe ganar la del contenedor.
+    #[test]
+    fn taxonomia_embebida_gana_a_la_externa() {
+        let dir = temp_dir("embebida");
+        std::fs::write(
+            dir.join("worlds/gpt-oss.json"),
+            taxonomy_json("gpt-oss", 24),
+        )
+        .unwrap();
+        let external = WorldTaxonomy::load(&dir.join("worlds/gpt-oss.json")).unwrap();
+        let mut embedded = external.clone();
+        embedded.worlds[0].id = "embebido".into();
+        embedded.worlds[1].id = "embebido2".into();
+        let value = serde_json::to_value(&embedded.worlds).unwrap();
+        let entry = cabrita::format::EmbeddedWorlds {
+            id: "gpt-oss".into(),
+            architecture: "gpt-oss".into(),
+            feature_dim: embedded.feature_dim,
+            version: embedded.version,
+            checksum: cabrita::format::canonical_checksum(&value).unwrap(),
+            worlds: value,
+        };
+        let router = ChatRouter::load_in(&dir, None, &[entry], "gpt-oss", 24, 32)
+            .unwrap()
+            .expect("debe cargar la taxonomía embebida");
+        let ids: Vec<&str> = router
+            .taxonomy
+            .worlds
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["embebido", "embebido2"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2492,7 +2576,7 @@ mod tests {
             taxonomy_json("gpt-oss", 24),
         )
         .unwrap();
-        let router = ChatRouter::load_in(&dir, None, "gpt-oss", 24, 32)
+        let router = ChatRouter::load_in(&dir, None, &[], "gpt-oss", 24, 32)
             .expect("la taxonomía propia es válida");
         assert!(router.is_some(), "debe cargar worlds/gpt-oss.json");
         let _ = std::fs::remove_dir_all(&dir);

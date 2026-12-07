@@ -294,7 +294,16 @@ impl GptOssConfig {
             .and_then(Value::as_u64)
             .map(|v| v as usize)
             .unwrap_or(context);
-        let (inv_freq, rope_attn_factor) = if rope_scaling_type.eq_ignore_ascii_case("yarn") {
+        let rope_mode = std::env::var("CABRITA_ROPE").unwrap_or_default();
+        let plain: Vec<f32> = (0..head_dim / 2)
+            .map(|i| 1.0 / rope_theta.powf((2 * i) as f32 / head_dim as f32))
+            .collect();
+        let (inv_freq, rope_attn_factor) = if rope_mode.eq_ignore_ascii_case("plain") {
+            (plain, 1.0)
+        } else if rope_mode.eq_ignore_ascii_case("linear") {
+            let f = rope_scaling_factor.max(1.0);
+            (plain.iter().map(|v| v / f).collect(), 1.0)
+        } else if rope_scaling_type.eq_ignore_ascii_case("yarn") {
             yarn_inv_freq(
                 head_dim,
                 rope_theta,
@@ -392,8 +401,10 @@ fn yarn_inv_freq(
     let correction = |num_rot: f64| -> f64 {
         (dim * (orig / (num_rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
     };
-    let low = correction(32.0).floor().max(0.0);
-    let high = correction(1.0).ceil().min((n.saturating_sub(1)) as f64);
+    // La referencia de gpt-oss usa los valores exactos (sin floor/ceil):
+    // redondear desplaza la rampa de interpolación de las frecuencias bajas.
+    let low = correction(32.0).max(0.0);
+    let high = correction(1.0).min((n.saturating_sub(1)) as f64);
     let mut inv = Vec::with_capacity(n);
     for i in 0..n {
         let pos_freq = 1.0 / base.powf((2 * i) as f64 / dim);

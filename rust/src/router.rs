@@ -74,6 +74,28 @@ impl WorldTaxonomy {
         }
     }
 
+    /// Reconstruye la taxonomía desde la copia guardada en la cabecera del
+    /// `.ukj`. Verifica la huella canónica antes de confiar en el contenido.
+    pub fn from_embedded(e: &crate::format::EmbeddedWorlds) -> Result<Self> {
+        let checksum = crate::format::canonical_checksum(&e.worlds)?;
+        if checksum != e.checksum {
+            return Err(Error::new(format!(
+                "taxonomía embebida '{}' con checksum inválido (esperado {}, calculado {})",
+                e.id, e.checksum, checksum
+            )));
+        }
+        let worlds: Vec<WorldSpec> = serde_json::from_value(e.worlds.clone())
+            .map_err(|err| Error::new(format!("taxonomía embebida '{}': {err}", e.id)))?;
+        let tax = Self {
+            version: e.version,
+            feature_dim: e.feature_dim,
+            architecture: Some(e.architecture.clone()),
+            worlds,
+        };
+        tax.validate()?;
+        Ok(tax)
+    }
+
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let data = std::fs::read(path)
             .map_err(|e| Error::new(format!("no se puede leer {}: {e}", path.display())))?;
@@ -556,6 +578,31 @@ pub fn evaluate_holdout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La taxonomía embebida en el `.ukj` se reconstruye y entrena igual que
+    /// la que viene de un archivo, y una huella manipulada se rechaza.
+    #[test]
+    fn embedded_taxonomy_roundtrip_and_checksum() {
+        let tax = fixture();
+        let value = serde_json::to_value(&tax.worlds).unwrap();
+        let e = crate::format::EmbeddedWorlds {
+            id: "olmoe".into(),
+            architecture: "olmoe".into(),
+            feature_dim: tax.feature_dim,
+            version: tax.version,
+            checksum: crate::format::canonical_checksum(&value).unwrap(),
+            worlds: value,
+        };
+        let back = WorldTaxonomy::from_embedded(&e).unwrap();
+        assert_eq!(back.worlds.len(), tax.worlds.len());
+        assert_eq!(back.feature_dim, tax.feature_dim);
+        assert_eq!(back.architecture.as_deref(), Some("olmoe"));
+        assert!(TinyRouter::train(&back).is_ok());
+
+        let mut bad = e.clone();
+        bad.checksum = "sha256:00".into();
+        assert!(WorldTaxonomy::from_embedded(&bad).is_err());
+    }
 
     fn fixture() -> WorldTaxonomy {
         WorldTaxonomy {

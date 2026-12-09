@@ -22,14 +22,19 @@ from .format import (
     align_up,
     build_routes,
     default_operators,
+    DENSITY_ROLE_SELECTORS,
     density_code,
+    density_for_role,
     density_table,
     json_bytes,
     json_safe,
     parse_density,
+    parse_density_map,
     plan_subs,
+    resolve_density_map,
     read_exact,
     slugify,
+    tensor_role,
     utc_now,
     validate_header,
     build_embedded_worlds,
@@ -439,9 +444,11 @@ def build_header(
     source_path: str,
     continue_irregular: bool = False,
     embedded_worlds: Optional[List[Dict[str, Any]]] = None,
+    density_map: Optional[str] = None,
 ) -> Dict[str, Any]:
     p = parse_density(density)
     density = density_code(p)
+    role_map = parse_density_map(density_map)
     names = [t.name for t in reader.tensors]
     route_of: Dict[str, str] = {}
     for r in build_routes(names):
@@ -451,9 +458,11 @@ def build_header(
     groups: List[List[Dict[str, Any]]] = []
     continued = 0
     for t in reader.tensors:
-        subs = plan_subs(t.nbytes, t.rows, p, t.block_bytes)
-        if continue_irregular and len(subs) < p:
-            entries = _continued_entries(t, p, route_of[t.name])
+        role = tensor_role(t.name)
+        p_eff = parse_density(density_for_role(role, role_map, density))
+        subs = plan_subs(t.nbytes, t.rows, p_eff, t.block_bytes)
+        if continue_irregular and len(subs) < p_eff:
+            entries = _continued_entries(t, p_eff, route_of[t.name])
             continued += 1
             groups.append(entries)
             continue
@@ -500,6 +509,39 @@ def build_header(
     total_params = sum(t.n_elements for t in reader.tensors)
     quant = detect_quantization(reader, Path(source_path).stem)
 
+    subtrees: List[Dict[str, Any]] = []
+    density_by_role: Dict[str, str] = {}
+    if role_map:
+        resolved = resolve_density_map(role_map)
+        roles_here = [tensor_role(e["name"]) for e in tensors]
+        for selector in role_map:
+            selected = [
+                e for e, r in zip(tensors, roles_here) if resolved.get(r) == selector
+            ]
+            if not selected:
+                continue
+            codes = {e["density"] for e in selected}
+            if len(codes) != 1:
+                example = sorted(codes)
+                raise UkjError(
+                    f"density-map: el subárbol '{selector}' produce densidades "
+                    f"mixtas ({', '.join(example)}); declara el mapa por rol"
+                )
+            actual = codes.pop()
+            subtrees.append(
+                {
+                    "id": selector,
+                    "code": actual,
+                    "roles": [selector],
+                    "tensors": len(selected),
+                    "subs": sum(len(e["subs"]) for e in selected),
+                    "index_bytes": 0,  # se mide al final, con sha256 incluido
+                }
+            )
+            for role, sel in resolved.items():
+                if sel == selector:
+                    density_by_role[role] = actual
+
     header: Dict[str, Any] = {
         "format": "UKJ",
         "version": VERSION,
@@ -537,15 +579,41 @@ def build_header(
         },
         "routes": routes,
         "operators": default_operators(),
-        "densities": density_table(density),
+        "densities": density_table(density, subtrees),
         "tensors": tensors,
     }
     if embedded_worlds:
         header["worlds"] = embedded_worlds
     manifest = build_architecture_manifest(reader, tensors)
     if manifest:
+        if density_by_role:
+            manifest["density_by_role"] = density_by_role
         header["architecture"] = manifest
     return header
+
+
+def fill_subtree_index_bytes(header: Dict[str, Any]) -> None:
+    """Mide el coste real del índice de cada subárbol en la cabecera.
+
+    Se llama al final, cuando cada entrada de tensor ya lleva su sha256, para
+    que `index_bytes` sea el tamaño exacto de esas entradas en el JSON escrito.
+    """
+    subtrees = header.get("densities", {}).get("subtrees")
+    if not subtrees:
+        return
+    for st in subtrees:
+        covered = set()
+        for selector in st["roles"]:
+            covered.update(DENSITY_ROLE_SELECTORS[selector])
+        total = 0
+        for entry in header["tensors"]:
+            if tensor_role(entry["name"]) in covered:
+                total += len(
+                    json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode(
+                        "utf-8"
+                    )
+                )
+        st["index_bytes"] = total
 
 
 def convert_gguf(
@@ -559,6 +627,7 @@ def convert_gguf(
     continue_irregular: bool = False,
     worlds: Optional[str] = None,
     worlds_dir: Optional[str] = None,
+    density_map: Optional[str] = None,
     log: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Convierte un GGUF a .ukj y, opcionalmente, materializa su .subs."""
@@ -603,6 +672,7 @@ def convert_gguf(
             source,
             continue_irregular=continue_irregular,
             embedded_worlds=embedded,
+            density_map=density_map,
         )
         payload_len = header["payload"]["length"]
         log(
@@ -613,6 +683,7 @@ def convert_gguf(
         header["payload"]["sha256"] = payload_sha
         for t in header["tensors"]:
             t["sha256"] = tensor_sha[t["name"]]
+        fill_subtree_index_bytes(header)
 
         header_bytes = json_bytes(header)
         header_sha = hashlib.sha256(header_bytes).hexdigest()
@@ -669,6 +740,8 @@ def convert_gguf(
         "continued_tensors": header["model"].get("continued_tensors", 0),
         "worlds_embedded": len(header.get("worlds", [])),
         "worlds_ids": [w["id"] for w in header.get("worlds", [])],
+        "density_map": density_map or None,
+        "subtrees": header["densities"].get("subtrees", []),
     }
     log(f".ukj escrito: {result['size'] / 1e9:.2f} GB")
 

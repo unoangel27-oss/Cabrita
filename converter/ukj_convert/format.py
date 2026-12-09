@@ -27,7 +27,7 @@ import math
 import re
 import struct
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 MAGIC = b"UKJ1"
 VERSION = 1
@@ -283,14 +283,244 @@ def default_operators() -> List[Dict[str, Any]]:
     ]
 
 
-def density_table(code: str) -> Dict[str, Any]:
-    return {
+def density_table(
+    code: str, subtrees: Optional[List[Dict[str, Any]]] = None
+) -> Dict[str, Any]:
+    table: Dict[str, Any] = {
         "default": code,
         "unit": "subparámetros por parámetro",
         "allowed": ALLOWED_DENSITIES,
         "aliases": {"p_p": "p1_p"},
         "declarations": [{"scope": "model", "code": code}],
     }
+    if subtrees:
+        table["subtrees"] = subtrees
+    return table
+
+
+# --- Densidad por subárbol (F5.2) -----------------------------------------
+#
+# Un subárbol es un conjunto de roles arquitectónicos. El conversor elige la
+# densidad p_p por selector (rol exacto o grupo) y la cabecera declara el
+# resultado con sus recuentos reales; el runtime lo valida contra los
+# subparámetros de cada tensor.
+
+DENSITY_ROLES = [
+    "expert",
+    "attention",
+    "router",
+    "shared",
+    "embedding",
+    "output",
+    "norm",
+    "other",
+]
+
+DENSITY_ROLE_SELECTORS: Dict[str, List[str]] = {
+    "expert": ["expert"],
+    "experts": ["expert"],
+    "attention": ["attention"],
+    "router": ["router"],
+    "shared": ["shared"],
+    "embedding": ["embedding"],
+    "output": ["output"],
+    "norm": ["norm"],
+    "other": ["other"],
+    "dense": ["attention", "router", "shared", "embedding", "output", "norm", "other"],
+}
+
+
+def tensor_role(name: str) -> str:
+    """Rol arquitectónico de un tensor, sin el sufijo de continue parameter."""
+    base = name
+    if ".c" in name:
+        head, tail = name.rsplit(".c", 1)
+        if tail.isdigit():
+            base = head
+    if base.endswith("_exps.weight"):
+        return "expert"
+    if base.endswith("ffn_gate_inp.weight"):
+        return "router"
+    if base.endswith("_shexp.weight"):
+        return "shared"
+    if base.endswith(
+        (".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight")
+    ):
+        return "attention"
+    if base == "token_embd.weight":
+        return "embedding"
+    if base == "output.weight":
+        return "output"
+    if base.endswith("_norm.weight"):
+        return "norm"
+    return "other"
+
+
+def parse_density_map(spec: Optional[str]) -> Dict[str, str]:
+    """`experts=p8_p,dense=p1_p` → {selector: código canónico}."""
+    if not spec:
+        return {}
+    if spec.strip().startswith("{"):
+        raise UkjError(
+            "density-map espera 'selector=pX_p,...', no un objeto JSON"
+        )
+    out: Dict[str, str] = {}
+    for part in spec.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise UkjError(
+                f"density-map: '{item}' no es 'selector=pX_p'"
+            )
+        selector, raw = (x.strip() for x in item.split("=", 1))
+        selector = selector.lower()
+        if selector not in DENSITY_ROLE_SELECTORS:
+            raise UkjError(
+                f"density-map: selector desconocido '{selector}'; usa "
+                + ", ".join(sorted(DENSITY_ROLE_SELECTORS))
+            )
+        try:
+            p = parse_density(raw)
+        except ValueError as exc:
+            raise UkjError(str(exc)) from exc
+        if selector in out and out[selector] != density_code(p):
+            raise UkjError(f"density-map: selector '{selector}' repetido")
+        out[selector] = density_code(p)
+    if not out:
+        raise UkjError("density-map: no declara ningún selector")
+    return out
+
+
+def resolve_density_map(density_map: Dict[str, str]) -> Dict[str, str]:
+    """rol → selector que manda, con prioridad para lo específico.
+
+    `experts` y `dense` son grupos; un selector de rol exacto (p. ej.
+    `attention=p2_p`) gana sobre `dense`. Así `attention=p2_p,dense=p1_p`
+    significa "atención p2, el resto de densos p1".
+    """
+    groups: Dict[str, str] = {}
+    exact: Dict[str, str] = {}
+    for selector in density_map:
+        target = groups if selector in ("dense", "experts") else exact
+        for role in DENSITY_ROLE_SELECTORS[selector]:
+            target[role] = selector
+    resolved = dict(groups)
+    resolved.update(exact)
+    return resolved
+
+
+def density_for_role(
+    role: str, density_map: Dict[str, str], default: str
+) -> str:
+    selector = resolve_density_map(density_map).get(role)
+    return density_map.get(selector, default) if selector else default
+
+
+def validate_subtrees(header: Dict[str, Any]) -> None:
+    """Densidad por subárbol (F5.2): misma regla que el runtime Rust.
+
+    Cada rol cubierto debe tener tensores con la densidad declarada y los
+    recuentos del subárbol deben coincidir con los reales.
+    """
+    densities = header.get("densities") or {}
+    subtrees = densities.get("subtrees") or []
+    if not isinstance(subtrees, list):
+        raise UkjError("densities.subtrees debe ser una lista")
+    owner: Dict[str, tuple[str, str]] = {}
+    candidates: Dict[str, List[tuple[int, str, str]]] = {}
+    ids = set()
+    for st in subtrees:
+        if not isinstance(st, dict):
+            raise UkjError("subárbol de densidad inválido")
+        sid = st.get("id")
+        if not sid or not isinstance(sid, str) or sid in ids:
+            raise UkjError(f"subárbol de densidad inválido o duplicado: {sid!r}")
+        ids.add(sid)
+        code = st.get("code")
+        if not isinstance(code, str):
+            raise UkjError(f"subárbol '{sid}': falta 'code'")
+        try:
+            parse_density(code)
+        except ValueError as exc:
+            raise UkjError(f"subárbol '{sid}': {exc}") from exc
+        roles = st.get("roles")
+        if not isinstance(roles, list) or not roles:
+            raise UkjError(f"subárbol '{sid}': no declara ningún rol")
+        for selector in roles:
+            covered = DENSITY_ROLE_SELECTORS.get(str(selector))
+            if covered is None:
+                raise UkjError(
+                    f"subárbol '{sid}': selector desconocido '{selector}'; usa "
+                    + ", ".join(sorted(DENSITY_ROLE_SELECTORS))
+                )
+            specificity = 0 if selector in ("dense", "experts") else 1
+            for role in covered:
+                candidates.setdefault(role, []).append((specificity, sid, code))
+    for role, cands in candidates.items():
+        cands.sort(key=lambda c: -c[0])
+        if len(cands) > 1 and cands[0][0] == cands[1][0]:
+            raise UkjError(
+                f"el rol '{role}' está cubierto por los subárboles "
+                f"'{cands[0][1]}' y '{cands[1][1]}'"
+            )
+        owner[role] = (cands[0][1], cands[0][2])
+
+    counts: Dict[str, tuple[int, int]] = {}
+    for t in header.get("tensors") or []:
+        if not isinstance(t, dict):
+            continue
+        name = str(t.get("name"))
+        hit = owner.get(tensor_role(name))
+        if not hit:
+            continue
+        sid, code = hit
+        actual = t.get("density")
+        if actual is None:
+            raise UkjError(
+                f"tensor '{name}' del subárbol '{sid}': falta 'density' "
+                f"(el subárbol declara {code})"
+            )
+        if str(actual) != code:
+            raise UkjError(
+                f"tensor '{name}' del subárbol '{sid}': densidad {actual} "
+                f"no coincide con la declarada {code} "
+                f"({len(t.get('subs') or [])} subparámetros)"
+            )
+        n, s = counts.get(sid, (0, 0))
+        counts[sid] = (n + 1, s + len(t.get("subs") or []))
+    for st in subtrees:
+        sid = st["id"]
+        n, s = counts.get(sid, (0, 0))
+        declared_t = st.get("tensors") or 0
+        declared_s = st.get("subs") or 0
+        if declared_t and declared_t != n:
+            raise UkjError(
+                f"subárbol '{sid}': declara {declared_t} tensores y tiene {n}"
+            )
+        if declared_s and declared_s != s:
+            raise UkjError(
+                f"subárbol '{sid}': declara {declared_s} subparámetros y tiene {s}"
+            )
+
+    arch = header.get("architecture") or {}
+    for role, code in (arch.get("density_by_role") or {}).items():
+        if role not in DENSITY_ROLES:
+            raise UkjError(
+                f"el manifiesto declara densidad para un rol desconocido: '{role}'"
+            )
+        if role in owner:
+            sid, covered_code = owner[role]
+            if covered_code != code:
+                raise UkjError(
+                    f"el manifiesto declara {role}={code} y el subárbol "
+                    f"'{sid}' usa {covered_code}"
+                )
+        elif any(tensor_role(str(t.get("name"))) == role for t in header.get("tensors") or []):
+            raise UkjError(
+                f"el manifiesto declara {role}={code} y la cabecera no tiene "
+                "ningún subárbol que cubra ese rol"
+            )
 
 
 def validate_header(header: Dict[str, Any], payload_len: int | None = None) -> None:
@@ -410,6 +640,7 @@ def validate_header(header: Dict[str, Any], payload_len: int | None = None) -> N
         parse_density(str(densities["default"]))
     except ValueError as exc:
         raise UkjError(str(exc)) from exc
+    validate_subtrees(header)
     # Validación del campo "partes" para sharding v2
     partes = header.get("partes")
     parte = header.get("parte")

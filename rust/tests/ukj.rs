@@ -1309,6 +1309,111 @@ fn fixture_with_manifest(dir: &Path, name: &str, scale: f64) -> PathBuf {
     path
 }
 
+/// Copia `tiny-olmoe-continue.ukj` declarando densidad por subárbol (F5.2):
+/// expertos p8_p y densos p1_p, con los recuentos reales del fixture.
+fn fixture_with_subtrees(dir: &Path, name: &str, corrupt: bool) -> PathBuf {
+    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let header_start = 88;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[header_start..header_start + header_len]).unwrap();
+    let payload = bytes[header_start + header_len..bytes.len() - 32].to_vec();
+
+    // Agrupa por rol; el fixture mezcla p1_p (cortes continued) y p8_p.
+    let mut roles: std::collections::BTreeMap<&str, (Option<String>, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for t in header["tensors"].as_array().unwrap() {
+        let role = cabrita::format::density_role(t["name"].as_str().unwrap());
+        let code = t["density"].as_str().map(|s| s.to_string());
+        let subs = t["subs"].as_array().map(|s| s.len()).unwrap_or(0);
+        let slot = roles.entry(role).or_insert((code.clone(), 0, 0));
+        if slot.0 != code {
+            slot.0 = None; // densidad mixta: no se declara subárbol
+        }
+        slot.1 += 1;
+        slot.2 += subs;
+    }
+    let mut subtrees = Vec::new();
+    for (role, (code, tensors, subs)) in roles {
+        let Some(code) = code else { continue };
+        let code = if role == "expert" && corrupt {
+            "p1_p".to_string()
+        } else {
+            code
+        };
+        subtrees.push(serde_json::json!({
+            "id": role,
+            "code": code,
+            "roles": [role],
+            "tensors": tensors,
+            "subs": subs,
+            "index_bytes": 0,
+        }));
+    }
+    header["densities"]["subtrees"] = serde_json::Value::Array(subtrees);
+    let path = dir.join(name);
+    write_ukj_file(&path, header, &payload);
+    path
+}
+
+#[test]
+fn cli_subtree_density_validates_and_loads() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_subtrees(dir.path(), "tiny-subtrees.ukj", false);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["verify", path.to_str().unwrap(), "--quick", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "loadbench",
+            path.to_str().unwrap(),
+            "--json",
+            "--repeat",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let file = &value["files"][0];
+    let trees = file["subtrees"].as_array().unwrap();
+    assert!(trees.len() >= 2);
+    assert!(trees
+        .iter()
+        .any(|t| t["id"] == "expert" && t["code"] == "p8_p"));
+    assert!(trees
+        .iter()
+        .any(|t| t["id"] == "norm" && t["code"] == "p1_p"));
+    assert!(file["index"]["p8_p"]["subs"].as_u64().unwrap() > 0);
+    assert!(file["index"]["p1_p"]["subs"].as_u64().unwrap() > 0);
+    assert!(file["index"]["p8_p"]["index_bytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn cli_incoherent_subtree_density_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_subtrees(dir.path(), "tiny-bad-subtrees.ukj", true);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["inspect", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no coincide con la declarada"), "{err}");
+    assert!(err.contains("subárbol"), "{err}");
+}
+
 #[test]
 fn cli_manifest_is_shown_and_enforced_on_load() {
     let dir = tempdir().unwrap();

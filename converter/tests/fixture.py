@@ -45,7 +45,7 @@ def tiny_tensors() -> List[Tuple[str, Tuple[int, ...], int, bytes]]:
     ]
 
 
-def write_tiny_gguf(path: str, alignment: int = 32) -> str:
+def write_tiny_gguf(path: str, alignment: int = 32, with_arch: bool = False) -> str:
     tensors = tiny_tensors()
     offsets = []
     cursor = 0
@@ -67,6 +67,16 @@ def write_tiny_gguf(path: str, alignment: int = 32) -> str:
         _kv_str_array("tokenizer.ggml.tokens", ["a", "b", "c"]),
         _kv_i32_array("tokenizer.ggml.token_type", [1, 1, 1]),
     ]
+    if with_arch:
+        kvs += [
+            _kv_u32("tiny.block_count", 1),
+            _kv_u32("tiny.embedding_length", 8),
+            _kv_u32("tiny.attention.head_count", 2),
+            _kv_u32("tiny.attention.head_count_kv", 1),
+            _kv_u32("tiny.attention.key_length", 4),
+            _kv_u32("tiny.feed_forward_length", 8),
+            _kv_u32("tiny.context_length", 128),
+        ]
     header += struct.pack("<Q", len(kvs))
     for kv in kvs:
         header += kv

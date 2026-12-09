@@ -1,0 +1,208 @@
+{
+  "generated_at": "2026-12-09T18:24:22.479669+00:00",
+  "source": "cabrita loadbench (medido, no estimado)",
+  "binary": "rust/target/release/cabrita (release)",
+  "command": "./rust/target/release/cabrita loadbench out/olmoe-q2_k-p1_p.ukj out/olmoe-q2_k-p3_p.ukj out/olmoe-q2_k-p5_p.ukj out/olmoe-q2_k-p8_p.ukj out/tiny-olmoe-subtrees.ukj --repeat 7 --json; ./rust/target/release/cabrita loadbench out/gpt-oss-20b-p8_p.ukj out/gpt-oss-20b-p12_p.ukj out/gpt-oss-20b-p8_p-manifest.ukj --repeat 5 --json",
+  "machine": {
+    "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
+    "cores": 16,
+    "ram_gb_decimal": 13
+  },
+  "definitions": {
+    "load_ms": "mediana de UkjFile::open(file, verify_payload=false, verify_trailer=false): lee preámbulo, valida cabecera JSON e índice de tensores",
+    "model_ms": "mediana de OlmoeModel::open: mmap del payload, índice de tensores y tokenizer",
+    "index_bytes": "suma de las entradas JSON de tensor con esa densidad, serializadas compactas (incluye sha256)",
+    "subtrees": "recuentos declarados por el conversor; index_bytes se midió sobre la cabecera escrita",
+    "gb": "1 GB = 1000 MB = 1e9 bytes (decimal)"
+  },
+  "files": [
+    {
+      "density_by_role": null,
+      "file": "out/olmoe-q2_k-p1_p.ukj",
+      "header_bytes": 1239436,
+      "index": {
+        "p1_p": {
+          "index_bytes": 62723,
+          "parse_ms": 0.581,
+          "subs": 195,
+          "tensors": 195
+        }
+      },
+      "load_ms_median": 9.426,
+      "load_ms_min": 8.963,
+      "model_ms_median": 53.03,
+      "payload_bytes": 2560980992,
+      "repeats": 7,
+      "subtrees": []
+    },
+    {
+      "density_by_role": null,
+      "file": "out/olmoe-q2_k-p3_p.ukj",
+      "header_bytes": 1270674,
+      "index": {
+        "p3_p": {
+          "index_bytes": 93961,
+          "parse_ms": 0.69,
+          "subs": 585,
+          "tensors": 195
+        }
+      },
+      "load_ms_median": 9.308,
+      "load_ms_min": 9.08,
+      "model_ms_median": 49.481,
+      "payload_bytes": 2560980992,
+      "repeats": 7,
+      "subtrees": []
+    },
+    {
+      "density_by_role": null,
+      "file": "out/olmoe-q2_k-p5_p.ukj",
+      "header_bytes": 1301890,
+      "index": {
+        "p5_p": {
+          "index_bytes": 125177,
+          "parse_ms": 0.706,
+          "subs": 975,
+          "tensors": 195
+        }
+      },
+      "load_ms_median": 8.773,
+      "load_ms_min": 8.636,
+      "model_ms_median": 48.191,
+      "payload_bytes": 2560980992,
+      "repeats": 7,
+      "subtrees": []
+    },
+    {
+      "density_by_role": null,
+      "file": "out/olmoe-q2_k-p8_p.ukj",
+      "header_bytes": 1348220,
+      "index": {
+        "p8_p": {
+          "index_bytes": 171476,
+          "parse_ms": 0.86,
+          "subs": 1560,
+          "tensors": 195
+        }
+      },
+      "load_ms_median": 7.638,
+      "load_ms_min": 7.527,
+      "model_ms_median": 44.275,
+      "payload_bytes": 2560980992,
+      "repeats": 7,
+      "subtrees": []
+    },
+    {
+      "density_by_role": {
+        "attention": "p1_p",
+        "embedding": "p1_p",
+        "expert": "p8_p",
+        "norm": "p1_p",
+        "other": "p1_p",
+        "output": "p1_p",
+        "router": "p1_p",
+        "shared": "p1_p"
+      },
+      "file": "out/tiny-olmoe-subtrees.ukj",
+      "header_bytes": 20986,
+      "index": {
+        "p1_p": {
+          "index_bytes": 3543,
+          "parse_ms": 0.034,
+          "subs": 12,
+          "tensors": 12
+        },
+        "p8_p": {
+          "index_bytes": 2350,
+          "parse_ms": 0.015,
+          "subs": 24,
+          "tensors": 3
+        }
+      },
+      "load_ms_median": 0.201,
+      "load_ms_min": 0.187,
+      "model_ms_median": 1.081,
+      "payload_bytes": 9344,
+      "repeats": 7,
+      "subtrees": [
+        {
+          "code": "p8_p",
+          "id": "experts",
+          "index_bytes": 2350,
+          "roles": [
+            "experts"
+          ],
+          "subs": 24,
+          "tensors": 3
+        },
+        {
+          "code": "p1_p",
+          "id": "dense",
+          "index_bytes": 3543,
+          "roles": [
+            "dense"
+          ],
+          "subs": 12,
+          "tensors": 12
+        }
+      ]
+    },
+    {
+      "density_by_role": null,
+      "file": "out/gpt-oss-20b-p8_p.ukj",
+      "header_bytes": 9758720,
+      "index": {
+        "p8_p": {
+          "index_bytes": 395188,
+          "parse_ms": 2.126,
+          "subs": 3672,
+          "tensors": 459
+        }
+      },
+      "load_ms_median": 50.344,
+      "load_ms_min": 49.033,
+      "model_ms_median": 383.785,
+      "payload_bytes": 11605483776,
+      "repeats": 5,
+      "subtrees": []
+    },
+    {
+      "density_by_role": null,
+      "file": "out/gpt-oss-20b-p12_p.ukj",
+      "header_bytes": 9899802,
+      "index": {
+        "p12_p": {
+          "index_bytes": 536267,
+          "parse_ms": 2.617,
+          "subs": 5508,
+          "tensors": 459
+        }
+      },
+      "load_ms_median": 55.818,
+      "load_ms_min": 52.768,
+      "model_ms_median": 380.683,
+      "payload_bytes": 11605483776,
+      "repeats": 5,
+      "subtrees": []
+    },
+    {
+      "density_by_role": {},
+      "file": "out/gpt-oss-20b-p8_p-manifest.ukj",
+      "header_bytes": 9766843,
+      "index": {
+        "p8_p": {
+          "index_bytes": 395188,
+          "parse_ms": 2.092,
+          "subs": 3672,
+          "tensors": 459
+        }
+      },
+      "load_ms_median": 51.189,
+      "load_ms_min": 50.798,
+      "model_ms_median": 383.025,
+      "payload_bytes": 11605483776,
+      "repeats": 5,
+      "subtrees": []
+    }
+  ]
+}

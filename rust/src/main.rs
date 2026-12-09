@@ -46,6 +46,8 @@ enum Command {
     Bench(BenchArgs),
     /// Contabilidad de bytes por tensor/token y presupuesto de RAM (F4.1)
     Budget(BudgetArgs),
+    /// Latencia de carga y coste del índice por densidad (F5.2)
+    Loadbench(LoadBenchArgs),
     /// Activa mundos, construye el plan de rutas y mide la carga perezosa
     Route(RouteArgs),
     /// Respaldos, restauración con rollback y reentrenamiento de mundos
@@ -265,6 +267,18 @@ struct BenchArgs {
     /// Expulsa el .ukj de la page cache antes de medir (techo real en frío)
     #[arg(long)]
     drop_page_cache: bool,
+}
+
+#[derive(Args)]
+struct LoadBenchArgs {
+    /// Modelos .ukj a medir
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// Repeticiones por archivo (se informa la mediana)
+    #[arg(long, default_value_t = 5)]
+    repeat: usize,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -1534,6 +1548,191 @@ fn repl(
     ExitCode::SUCCESS
 }
 
+fn cmd_loadbench(args: LoadBenchArgs) -> ExitCode {
+    let mut reports = Vec::new();
+    for file in &args.files {
+        let mut samples = Vec::new();
+        // Primer open fuera de la medida: deja hecha la caché de metadatos.
+        if let Err(e) = UkjFile::open(file, false, false) {
+            eprintln!("error: {}: {e}", file.display());
+            return ExitCode::from(2);
+        }
+        for _ in 0..args.repeat.max(1) {
+            let t0 = Instant::now();
+            match UkjFile::open(file, false, false) {
+                Ok(_) => samples.push(t0.elapsed().as_secs_f64() * 1000.0),
+                Err(e) => {
+                    eprintln!("error: {}: {e}", file.display());
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        let ukj = match UkjFile::open(file, false, false) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("error: {}: {e}", file.display());
+                return ExitCode::from(2);
+            }
+        };
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = samples[samples.len() / 2];
+        let min = *samples.first().unwrap_or(&median);
+
+        // Latencia de la carga completa (mmap + índice de tensores + tokenizer),
+        // que es lo que paga un `chat` antes de generar.
+        let mut model_samples = Vec::new();
+        for _ in 0..args.repeat.max(1) {
+            let t0 = Instant::now();
+            if let Err(e) = OlmoeModel::open(file) {
+                eprintln!("error: {}: {e}", file.display());
+                return ExitCode::from(2);
+            }
+            model_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        model_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let model_median = model_samples[model_samples.len() / 2];
+
+        // Coste del índice por densidad: tamaño real de cada entrada JSON y
+        // tiempo de deserializarla, medidos sobre la cabecera del archivo.
+        let value: serde_json::Value = match serde_json::from_slice(&ukj.container.header_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {}: cabecera no parseable: {e}", file.display());
+                return ExitCode::from(2);
+            }
+        };
+        let default = ukj.header.densities.default.clone();
+        let mut by_density: std::collections::BTreeMap<String, serde_json::Value> =
+            std::collections::BTreeMap::new();
+        let mut index_ms: std::collections::BTreeMap<String, f64> =
+            std::collections::BTreeMap::new();
+        if let Some(list) = value.get("tensors").and_then(|t| t.as_array()) {
+            for entry in list {
+                let density = entry
+                    .get("density")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&default)
+                    .to_string();
+                let bytes = serde_json::to_vec(entry).map(|v| v.len()).unwrap_or(0);
+                let subs = entry
+                    .get("subs")
+                    .and_then(|v| v.as_array())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let t0 = Instant::now();
+                let _ = serde_json::from_value::<cabrita::format::Tensor>(entry.clone());
+                *index_ms.entry(density.clone()).or_insert(0.0) +=
+                    t0.elapsed().as_secs_f64() * 1000.0;
+                let slot = by_density.entry(density).or_insert_with(
+                    || serde_json::json!({"tensors": 0u64, "subs": 0u64, "index_bytes": 0u64}),
+                );
+                slot["tensors"] = serde_json::json!(slot["tensors"].as_u64().unwrap_or(0) + 1);
+                slot["subs"] = serde_json::json!(slot["subs"].as_u64().unwrap_or(0) + subs as u64);
+                slot["index_bytes"] =
+                    serde_json::json!(slot["index_bytes"].as_u64().unwrap_or(0) + bytes as u64);
+            }
+        }
+        let mut densities = serde_json::Map::new();
+        for (code, mut stat) in by_density {
+            stat["parse_ms"] = serde_json::json!(
+                (index_ms.get(&code).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0
+            );
+            densities.insert(code, stat);
+        }
+        let subtrees = ukj
+            .header
+            .densities
+            .subtrees
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "code": s.code,
+                    "roles": s.roles,
+                    "tensors": s.tensors,
+                    "subs": s.subs,
+                    "index_bytes": s.index_bytes,
+                })
+            })
+            .collect::<Vec<_>>();
+        let arch_density = ukj
+            .header
+            .architecture
+            .as_ref()
+            .map(|a| serde_json::to_value(&a.density_by_role).unwrap_or_default())
+            .unwrap_or(serde_json::Value::Null);
+        reports.push(serde_json::json!({
+            "file": file.display().to_string(),
+            "header_bytes": ukj.container.header_bytes.len(),
+            "payload_bytes": ukj.container.payload_len,
+            "load_ms_median": (median * 1000.0).round() / 1000.0,
+            "load_ms_min": (min * 1000.0).round() / 1000.0,
+            "model_ms_median": (model_median * 1000.0).round() / 1000.0,
+            "repeats": samples.len(),
+            "index": densities,
+            "subtrees": subtrees,
+            "density_by_role": arch_density,
+        }));
+    }
+
+    if args.json {
+        print_json(&serde_json::json!({ "ok": true, "files": reports }));
+        return ExitCode::SUCCESS;
+    }
+    for r in &reports {
+        println!(
+            "\n{} · cabecera {:.2} MB · payload {:.2} GB · carga mediana {:.3} ms",
+            r["file"].as_str().unwrap_or("?"),
+            r["header_bytes"].as_u64().unwrap_or(0) as f64 / 1e6,
+            r["payload_bytes"].as_u64().unwrap_or(0) as f64 / 1e9,
+            r["load_ms_median"].as_f64().unwrap_or(0.0),
+        );
+        println!(
+            "  carga completa (modelo + tokenizer): {:.2} ms",
+            r["model_ms_median"].as_f64().unwrap_or(0.0)
+        );
+        println!(
+            "{:<8} {:>8} {:>8} {:>14} {:>10}",
+            "densidad", "tensores", "subs", "índice (B)", "parse (ms)"
+        );
+        let mut rows: Vec<(u32, &String, &serde_json::Value)> = r["index"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        let n = cabrita::parse_density(k).unwrap_or(999);
+                        (n, k, v)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.sort_by_key(|(n, _, _)| *n);
+        for (_, code, stat) in rows {
+            println!(
+                "{:<8} {:>8} {:>8} {:>14} {:>10.3}",
+                code,
+                stat["tensors"].as_u64().unwrap_or(0),
+                stat["subs"].as_u64().unwrap_or(0),
+                stat["index_bytes"].as_u64().unwrap_or(0),
+                stat["parse_ms"].as_f64().unwrap_or(0.0),
+            );
+        }
+        if let Some(trees) = r["subtrees"].as_array() {
+            for st in trees {
+                println!(
+                    "  subárbol {}: {} · {} tensores · {} subs · índice {} B",
+                    st["id"].as_str().unwrap_or("?"),
+                    st["code"].as_str().unwrap_or("?"),
+                    st["tensors"].as_u64().unwrap_or(0),
+                    st["subs"].as_u64().unwrap_or(0),
+                    st["index_bytes"].as_u64().unwrap_or(0),
+                );
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_budget(args: BudgetArgs) -> ExitCode {
     let model = match OlmoeModel::open(&args.file) {
         Ok(m) => m,
@@ -2734,6 +2933,7 @@ fn main() -> ExitCode {
         Command::Chat(args) => cmd_chat(args),
         Command::Bench(args) => cmd_bench(args),
         Command::Budget(args) => cmd_budget(args),
+        Command::Loadbench(args) => cmd_loadbench(args),
         Command::Route(args) => cmd_route(args),
         Command::World(args) => cmd_world(args),
         Command::Memory(args) => cmd_memory(args),

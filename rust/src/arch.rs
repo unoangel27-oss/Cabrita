@@ -295,6 +295,7 @@ mod tests {
             context: 131072,
             active_bytes_per_token: 0,
             quant_by_role: roles,
+            density_by_role: BTreeMap::new(),
             layer,
         }
     }

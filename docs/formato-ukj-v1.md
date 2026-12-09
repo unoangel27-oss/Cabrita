@@ -143,6 +143,32 @@ New conversions embed an optional `architecture` object describing the model and
 
 The runtime recomputes `active_bytes_per_token` from the same fields (block bytes of each GGML type, top-k experts, shared experts, router, norms, output and one embedding row). If the declared value is off by more than 1 %, the model is **refused at load** with the breakdown; `inspect` still opens it and shows `consistent: false`. `--ram-budget` below the computed value is also refused. A `.ukj` without the object keeps loading with an *unknown* budget.
 
+### Density per subtree (F5.2)
+
+`densities` can declare an optional `subtrees` list; each entry groups architectural roles that share one `p_p` density:
+
+```json
+"densities": {
+  "default": "p1_p",
+  "subtrees": [
+    {"id": "experts", "code": "p8_p", "roles": ["experts"],
+     "tensors": 3, "subs": 24, "index_bytes": 2350},
+    {"id": "dense", "code": "p1_p", "roles": ["dense"],
+     "tensors": 12, "subs": 12, "index_bytes": 3543}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | unique, human-readable name |
+| `code` | requested effective density (`p1_p`…`p8_p`) |
+| `roles` | selectors covered: `expert`/`experts`, `attention`, `router`, `shared`, `embedding`, `output`, `norm`, `other`, `dense` |
+| `tensors`, `subs` | real counts written by the converter (0 = not declared) |
+| `index_bytes` | measured size of those tensor entries in the header |
+
+`architecture.density_by_role` records the resolved role → density map. The header is rejected if a tensor of a covered role does not carry the subtree density, if the counts disagree, or if the manifest and the subtree contradict each other. Without `subtrees`, density stays per tensor as before. Implementation and measurements: `docs/fase5-manifiesto-arquitectura.md`.
+
 ### Sharding v2
 
 A model can be distributed as N valid `.ukj` parts. Each part repeats the header but lists only its own tensors and adds:
@@ -394,7 +420,7 @@ Test model: `allenai/OLMoE-1B-7B-0924-Instruct-GGUF`, `olmoe-1b-7b-0924-instruct
 |---|---|
 | GGUF read | v3, 195 tensors, 38 metadata |
 | Parameters | 6.919.161.856 |
-| UKJ payload | 2.560.980.992 bytes (2.39 GiB) |
+| UKJ payload | 2.560.980.992 bytes (2.56 GB decimal) |
 | SHA-256 payload | `25e12a6e…e0acee02` (identical in `p1_p` and `p3_p`) |
 | Roundtrip | 195/195 tensors identical to the GGUF, byte to byte |
 | `p1_p` | 195 subparameters |

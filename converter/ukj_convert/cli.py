@@ -43,6 +43,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             continue_irregular=args.continue_irregular,
             worlds=args.worlds,
             worlds_dir=args.worlds_dir,
+            density_map=args.density_map,
             log=log,
         )
     except (UkjError, ValueError, OSError) as exc:
@@ -52,6 +53,11 @@ def cmd_convert(args: argparse.Namespace) -> int:
     else:
         print(f"OK · {result['output']}")
         print(f"model_id: {result['model_id']} · densidad: {result['density']}")
+        for st in result.get("subtrees") or []:
+            print(
+                f"subárbol {st['id']}: {st['code']} · {st['tensors']} tensores · "
+                f"{st['subs']} subparámetros · índice {st['index_bytes']} B"
+            )
         print(f"payload sha256: {result['payload_sha256']}")
         if result.get("continued_tensors"):
             print(f"continue parameter: {result['continued_tensors']} tensores irregulares")
@@ -169,6 +175,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--density",
         default="p1_p",
         help="cuantización p_p: p1_p…p8_p (p_p = p1_p)",
+    )
+    c.add_argument(
+        "--density-map",
+        help=(
+            "densidad fina por subárbol, p. ej. 'experts=p8_p,dense=p1_p'; "
+            "selectores: experts, attention, router, shared, embedding, output, norm, other, dense"
+        ),
     )
     c.add_argument("--model-id", help="id del modelo (por defecto, nombre del GGUF)")
     c.add_argument("--no-subs", action="store_true", help="no materializar .subs")

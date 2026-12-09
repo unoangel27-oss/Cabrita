@@ -126,6 +126,24 @@ refuses a model whose manifest does not match, or whose active bytes exceed
 Details and the exact byte breakdown in
 [fase5-manifiesto-arquitectura.md](docs/fase5-manifiesto-arquitectura.md).
 
+### Density per subtree (F5.2)
+
+`--density-map` chooses `p_p` by architectural role instead of one value for the
+whole model, and writes the result to `densities.subtrees` plus
+`architecture.density_by_role`. The runtime rejects a header whose subtrees
+disagree with the real `subs` or with the manifest. The payload is byte-identical
+to a uniform conversion.
+
+```bash
+./bin/ukj-convert convert out/tiny-olmoe.gguf -o out/tiny-olmoe-subtrees.ukj \
+    --density-map "experts=p8_p,dense=p1_p" --no-subs --force
+./target/release/cabrita loadbench out/olmoe-q2_k-p1_p.ukj out/olmoe-q2_k-p8_p.ukj \
+    --repeat 7 --json
+```
+
+Measured index/latency table in
+[fase5-manifiesto-arquitectura.md](docs/fase5-manifiesto-arquitectura.md#medición-real-no-estimada).
+
 ### Router
 
 ```bash

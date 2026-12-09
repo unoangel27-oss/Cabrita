@@ -75,6 +75,10 @@ pub struct Architecture {
     /// Cuantización por rol fuera de las capas: `output`, `embedding`.
     #[serde(default)]
     pub quant_by_role: BTreeMap<String, String>,
+    /// Densidad `p_p` declarada por rol arquitectónico (F5.2). Debe coincidir
+    /// con los subárboles de `densities.subtrees`; un `.ukj` antiguo no la trae.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub density_by_role: BTreeMap<String, String>,
     #[serde(default)]
     pub layer: Vec<ArchLayer>,
 }
@@ -265,6 +269,102 @@ pub struct Densities {
     pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub declarations: serde_json::Value,
+    /// Densidad fina por subárbol arquitectónico (F5.2). Opcional: los `.ukj`
+    /// anteriores reparten la densidad por tensor o por ruta.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtrees: Vec<DensitySubtree>,
+}
+
+/// Densidad `p_p` de un subárbol: un conjunto de roles arquitectónicos con la
+/// misma granularidad de subparámetros. Los recuentos son los reales que el
+/// conversor midió al escribir el contenedor (0 = no declarados).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DensitySubtree {
+    /// Identificador legible, p. ej. `expertos` o `densos`.
+    pub id: String,
+    /// Densidad que cumplen todos los tensores del subárbol.
+    pub code: String,
+    /// Selectores que cubre: roles (`expert`, `attention`, …) o grupos
+    /// (`experts`, `dense`).
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub tensors: usize,
+    #[serde(default)]
+    pub subs: usize,
+    /// Bytes que ocupan en la cabecera las entradas de índice de sus tensores.
+    #[serde(default)]
+    pub index_bytes: u64,
+}
+
+/// Roles arquitectónicos que entiende la densidad por subárbol.
+pub const DENSITY_ROLES: &[&str] = &[
+    "expert",
+    "attention",
+    "router",
+    "shared",
+    "embedding",
+    "output",
+    "norm",
+    "other",
+];
+
+/// Nombre del rol de un tensor, sin el sufijo de `continue parameter`.
+pub fn density_role(name: &str) -> &'static str {
+    let name = strip_continued_suffix(name);
+    if name.ends_with("_exps.weight") {
+        "expert"
+    } else if name.ends_with("ffn_gate_inp.weight") {
+        "router"
+    } else if name.ends_with("_shexp.weight") {
+        "shared"
+    } else if name.ends_with(".attn_q.weight")
+        || name.ends_with(".attn_k.weight")
+        || name.ends_with(".attn_v.weight")
+        || name.ends_with(".attn_output.weight")
+    {
+        "attention"
+    } else if name == "token_embd.weight" {
+        "embedding"
+    } else if name == "output.weight" {
+        "output"
+    } else if name.ends_with("_norm.weight") {
+        "norm"
+    } else {
+        "other"
+    }
+}
+
+fn strip_continued_suffix(name: &str) -> &str {
+    if let Some((base, tail)) = name.rsplit_once(".c") {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    name
+}
+
+/// Roles que cubre un selector. Devuelve `None` si el selector no existe.
+pub fn density_selector_roles(selector: &str) -> Option<&'static [&'static str]> {
+    match selector {
+        "expert" | "experts" => Some(&["expert"]),
+        "attention" => Some(&["attention"]),
+        "router" => Some(&["router"]),
+        "shared" => Some(&["shared"]),
+        "embedding" => Some(&["embedding"]),
+        "output" => Some(&["output"]),
+        "norm" => Some(&["norm"]),
+        "other" => Some(&["other"]),
+        "dense" => Some(&[
+            "attention",
+            "router",
+            "shared",
+            "embedding",
+            "output",
+            "norm",
+            "other",
+        ]),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +602,134 @@ pub fn validate_header(header: &Header, payload_len: u64) -> Result<()> {
         }
     }
     parse_density(&header.densities.default)?;
+    validate_subtrees(header)?;
+    Ok(())
+}
+
+/// Valida la densidad por subárbol (F5.2) y su coherencia con los
+/// subparámetros reales de cada tensor y con el manifiesto de arquitectura.
+fn validate_subtrees(header: &Header) -> Result<()> {
+    // Candidatos por rol: (especificidad, id del subárbol, densidad). Los
+    // selectores de rol exacto ganan sobre los grupos `dense`/`experts`.
+    let mut candidates: std::collections::HashMap<&str, Vec<(u8, &str, &str)>> =
+        std::collections::HashMap::new();
+    let mut ids: HashSet<&str> = HashSet::new();
+    for st in &header.densities.subtrees {
+        if st.id.is_empty() || !ids.insert(st.id.as_str()) {
+            return Err(Error::new(format!(
+                "subárbol de densidad inválido o duplicado: {:?}",
+                st.id
+            )));
+        }
+        parse_density(&st.code)?;
+        if st.roles.is_empty() {
+            return Err(Error::new(format!(
+                "subárbol '{}': no declara ningún rol",
+                st.id
+            )));
+        }
+        for selector in &st.roles {
+            let roles = density_selector_roles(selector).ok_or_else(|| {
+                Error::new(format!(
+                    "subárbol '{}': selector desconocido '{selector}'; usa expert/experts, attention, router, shared, embedding, output, norm, other o dense",
+                    st.id
+                ))
+            })?;
+            let specificity = if selector == "dense" || selector == "experts" {
+                0
+            } else {
+                1
+            };
+            for role in roles {
+                candidates.entry(role).or_default().push((
+                    specificity,
+                    st.id.as_str(),
+                    st.code.as_str(),
+                ));
+            }
+        }
+    }
+    let mut owner: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
+    for (role, mut cands) in candidates {
+        cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+        if cands.len() > 1 && cands[0].0 == cands[1].0 {
+            return Err(Error::new(format!(
+                "el rol '{role}' está cubierto por los subárboles '{}' y '{}'",
+                cands[0].1, cands[1].1
+            )));
+        }
+        owner.insert(role, (cands[0].1, cands[0].2));
+    }
+
+    // Cada tensor de un rol cubierto debe declarar exactamente esa densidad.
+    let mut counts: std::collections::HashMap<&str, (usize, usize)> =
+        std::collections::HashMap::new();
+    for t in &header.tensors {
+        let Some((id, code)) = owner.get(density_role(&t.name)).copied() else {
+            continue;
+        };
+        let actual = t.density.as_deref().ok_or_else(|| {
+            Error::new(format!(
+                "tensor '{}' del subárbol '{id}': falta 'density' (el subárbol declara {code})",
+                t.name
+            ))
+        })?;
+        if actual != code {
+            return Err(Error::new(format!(
+                "tensor '{}' del subárbol '{id}': densidad {actual} no coincide con la declarada {code} ({} subparámetros)",
+                t.name,
+                t.subs.len()
+            )));
+        }
+        let entry = counts.entry(id).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += t.subs.len();
+    }
+    for st in &header.densities.subtrees {
+        let (n_tensors, n_subs) = counts.get(st.id.as_str()).copied().unwrap_or((0, 0));
+        if st.tensors != 0 && st.tensors != n_tensors {
+            return Err(Error::new(format!(
+                "subárbol '{}': declara {} tensores y tiene {n_tensors}",
+                st.id, st.tensors
+            )));
+        }
+        if st.subs != 0 && st.subs != n_subs {
+            return Err(Error::new(format!(
+                "subárbol '{}': declara {} subparámetros y tiene {n_subs}",
+                st.id, st.subs
+            )));
+        }
+    }
+
+    // El manifiesto de arquitectura (F5.1) y los subárboles deben coincidir.
+    if let Some(arch) = &header.architecture {
+        for (role, code) in &arch.density_by_role {
+            if !DENSITY_ROLES.contains(&role.as_str()) {
+                return Err(Error::new(format!(
+                    "el manifiesto declara densidad para un rol desconocido: '{role}'"
+                )));
+            }
+            match owner.get(role.as_str()) {
+                Some((id, covered)) if *covered == code.as_str() => {}
+                Some((id, covered)) => {
+                    return Err(Error::new(format!(
+                        "el manifiesto declara {role}={code} y el subárbol '{id}' usa {covered}"
+                    )))
+                }
+                None => {
+                    let present = header
+                        .tensors
+                        .iter()
+                        .any(|t| density_role(&t.name) == role.as_str());
+                    if present {
+                        return Err(Error::new(format!(
+                            "el manifiesto declara {role}={code} y la cabecera no tiene ningún subárbol que cubra ese rol"
+                        )));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -549,6 +777,129 @@ mod tests {
         let text = serde_json::to_string(&e).unwrap();
         let back: EmbeddedWorlds = serde_json::from_str(&text).unwrap();
         assert_eq!(e, back);
+    }
+
+    #[test]
+    fn density_roles_classify_tensors() {
+        assert_eq!(density_role("blk.0.ffn_gate_exps.weight"), "expert");
+        assert_eq!(density_role("blk.3.ffn_up_exps.weight.c1"), "expert");
+        assert_eq!(density_role("blk.0.ffn_gate_inp.weight"), "router");
+        assert_eq!(density_role("blk.0.ffn_gate_shexp.weight"), "shared");
+        assert_eq!(density_role("blk.0.attn_q.weight"), "attention");
+        assert_eq!(density_role("blk.0.attn_output.weight"), "attention");
+        assert_eq!(density_role("token_embd.weight"), "embedding");
+        assert_eq!(density_role("output.weight"), "output");
+        assert_eq!(density_role("blk.0.attn_norm.weight"), "norm");
+        assert_eq!(density_role("blk.0.attn_bias"), "other");
+        assert_eq!(density_role("blk.0.weight.c12"), "other");
+    }
+
+    fn subtree_header(subtrees: serde_json::Value, density: &str) -> Header {
+        serde_json::from_value(json!({
+            "format": "UKJ",
+            "version": 1,
+            "model": {"id": "m"},
+            "payload": {"length": 64, "alignment": 8},
+            "routes": [{"id": "global", "tensors": ["token_embd.weight"]}],
+            "operators": [{"name": "stop-subparameter"}],
+            "densities": {"default": "p1_p", "subtrees": subtrees},
+            "tensors": [{
+                "name": "token_embd.weight",
+                "dims": [2],
+                "ggml_type": 0,
+                "type": "F32",
+                "offset": 0,
+                "nbytes": 8,
+                "rows": 1,
+                "density": density,
+                "subs": [{"index": 0, "row_start": 0, "row_count": 0,
+                          "byte_offset": 0, "nbytes": 8}]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn coherent_subtree() -> serde_json::Value {
+        json!([{"id": "densos", "code": "p1_p", "roles": ["dense"],
+                "tensors": 1, "subs": 1, "index_bytes": 120}])
+    }
+
+    #[test]
+    fn subtree_density_accepts_coherent_header() {
+        let h = subtree_header(coherent_subtree(), "p1_p");
+        validate_header(&h, 64).unwrap();
+    }
+
+    #[test]
+    fn subtree_density_rejects_code_mismatch() {
+        let h = subtree_header(coherent_subtree(), "p1_p");
+        let mut h2 = h.clone();
+        h2.densities.subtrees[0].code = "p2_p".into();
+        let err = validate_header(&h2, 64).unwrap_err().to_string();
+        assert!(err.contains("no coincide con la declarada"), "{err}");
+        assert!(err.contains("token_embd.weight"), "{err}");
+    }
+
+    #[test]
+    fn subtree_density_specific_selector_wins_over_group() {
+        let trees = json!([
+            {"id": "attention", "code": "p2_p", "roles": ["attention"]},
+            {"id": "dense", "code": "p1_p", "roles": ["dense"]}
+        ]);
+        let h = subtree_header(trees, "p1_p");
+        // El tensor es embedding: lo cubre `dense`, no `attention`.
+        validate_header(&h, 64).unwrap();
+    }
+
+    #[test]
+    fn subtree_density_rejects_duplicate_specificity() {
+        let trees = json!([
+            {"id": "a", "code": "p1_p", "roles": ["attention"]},
+            {"id": "b", "code": "p1_p", "roles": ["attention"]}
+        ]);
+        let h = subtree_header(trees, "p1_p");
+        let err = validate_header(&h, 64).unwrap_err().to_string();
+        assert!(err.contains("cubierto por los subárboles"), "{err}");
+    }
+
+    #[test]
+    fn subtree_density_rejects_unknown_selector() {
+        let trees = json!([{"id": "x", "code": "p1_p", "roles": ["experto"]}]);
+        let h = subtree_header(trees, "p1_p");
+        let err = validate_header(&h, 64).unwrap_err().to_string();
+        assert!(err.contains("selector desconocido"), "{err}");
+    }
+
+    #[test]
+    fn subtree_density_rejects_wrong_counts() {
+        let trees = json!([{"id": "densos", "code": "p1_p", "roles": ["dense"],
+                            "tensors": 2, "subs": 1}]);
+        let h = subtree_header(trees, "p1_p");
+        let err = validate_header(&h, 64).unwrap_err().to_string();
+        assert!(err.contains("declara 2 tensores"), "{err}");
+    }
+
+    #[test]
+    fn subtree_density_cross_checks_manifest() {
+        let h = subtree_header(coherent_subtree(), "p1_p");
+        let mut h2 = h.clone();
+        h2.architecture = Some(Architecture {
+            density_by_role: BTreeMap::from([("embedding".into(), "p2_p".into())]),
+            ..Default::default()
+        });
+        let err = validate_header(&h2, 64).unwrap_err().to_string();
+        assert!(
+            err.contains("el manifiesto declara embedding=p2_p"),
+            "{err}"
+        );
+
+        // Un rol sin tensores en el modelo puede declararse sin subárbol.
+        let mut h3 = subtree_header(json!([]), "p1_p");
+        h3.architecture = Some(Architecture {
+            density_by_role: BTreeMap::from([("shared".into(), "p2_p".into())]),
+            ..Default::default()
+        });
+        validate_header(&h3, 64).unwrap();
     }
 
     /// Una cabecera antigua (sin `worlds`) sigue deserializando y deja el

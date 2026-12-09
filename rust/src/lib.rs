@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod chat;
 pub mod checkpoint;
 pub mod container;

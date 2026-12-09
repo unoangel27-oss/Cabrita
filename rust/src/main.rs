@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 
+use cabrita::budget;
 use cabrita::chat::{ChatSession, GenOptions, TurnMetrics};
 use cabrita::eval::{
     greedy, perplexity_tokens_window, qa, token_probs, token_probs_tokens, QaItem,
@@ -43,6 +44,8 @@ enum Command {
     Chat(ChatArgs),
     /// Genera tokens y reporta métricas sin REPL
     Bench(BenchArgs),
+    /// Contabilidad de bytes por tensor/token y presupuesto de RAM (F4.1)
+    Budget(BudgetArgs),
     /// Activa mundos, construye el plan de rutas y mide la carga perezosa
     Route(RouteArgs),
     /// Respaldos, restauración con rollback y reentrenamiento de mundos
@@ -179,6 +182,12 @@ struct ChatArgs {
     /// Caché LRU de expertos residentes (MB; 0 = streaming con MADV_DONTNEED)
     #[arg(long, default_value_t = 3072)]
     expert_cache_mb: usize,
+    /// Techo duro de RAM (MB). Si la configuración no cabe, se rechaza al cargar.
+    #[arg(long = "ram-budget", default_value_t = 0)]
+    ram_budget_mb: usize,
+    /// Expulsa el .ukj de la page cache antes del primer turno
+    #[arg(long)]
+    drop_page_cache: bool,
     /// Salida JSON (respuesta + métricas)
     #[arg(long)]
     json: bool,
@@ -250,6 +259,31 @@ struct BenchArgs {
     /// Caché LRU de expertos residentes (MB; 0 = streaming con MADV_DONTNEED)
     #[arg(long, default_value_t = 3072)]
     expert_cache_mb: usize,
+    /// Techo duro de RAM (MB). Si la configuración no cabe, se rechaza al cargar.
+    #[arg(long = "ram-budget", default_value_t = 0)]
+    ram_budget_mb: usize,
+    /// Expulsa el .ukj de la page cache antes de medir (techo real en frío)
+    #[arg(long)]
+    drop_page_cache: bool,
+}
+
+#[derive(Args)]
+struct BudgetArgs {
+    /// Modelo .ukj
+    file: PathBuf,
+    #[arg(long, default_value_t = 512)]
+    ctx: usize,
+    /// Caché LRU de expertos residentes (MB) que se supone activa
+    #[arg(long, default_value_t = 3072)]
+    expert_cache_mb: usize,
+    /// Techo duro de RAM (MB) que se comprueba
+    #[arg(long = "ram-budget", default_value_t = 0)]
+    ram_budget_mb: usize,
+    /// Lista completa de tensores, no solo los grupos
+    #[arg(long)]
+    tensors: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -544,7 +578,7 @@ enum SubsCommand {
     },
 }
 
-fn print_json(value: &serde_json::Value) {
+fn print_json<T: serde::Serialize>(value: &T) {
     match serde_json::to_string_pretty(value) {
         Ok(s) => println!("{s}"),
         Err(e) => eprintln!("error: no se pudo serializar la salida: {e}"),
@@ -1177,6 +1211,34 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
         }
     }
     session.model.set_expert_cache_mb(args.expert_cache_mb);
+    if args.ram_budget_mb > 0 {
+        let cfg = session.model.config().clone();
+        let file_bytes = session.model.payload_len();
+        match budget::enforce(
+            &cfg,
+            file_bytes,
+            args.ctx,
+            args.expert_cache_mb,
+            args.ram_budget_mb,
+        ) {
+            Ok(plan) => {
+                if let Some(note) = budget::thrash_note(&plan) {
+                    eprintln!("aviso: {note}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(3);
+            }
+        }
+    }
+    if args.drop_page_cache {
+        budget::debug_cache("antes del vaciado");
+        if let Err(e) = session.model.drop_page_cache() {
+            eprintln!("aviso: no se pudo vaciar la page cache: {e}");
+        }
+        budget::debug_cache("después del vaciado");
+    }
     if args.backend == "vulkan" {
         match session.model.enable_vulkan(args.vulkan_cache_mb) {
             Ok(info) => eprintln!(
@@ -1465,6 +1527,99 @@ fn repl(
     ExitCode::SUCCESS
 }
 
+fn cmd_budget(args: BudgetArgs) -> ExitCode {
+    let model = match OlmoeModel::open(&args.file) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let report = budget::report(&model, args.ctx, args.expert_cache_mb, args.ram_budget_mb);
+    if args.json {
+        print_json(&report);
+        return ExitCode::SUCCESS;
+    }
+    println!("modelo: {} · densidad {}", report.model, report.density);
+    println!(
+        "archivo: {} · tensores {}",
+        budget::fmt_bytes(report.file_bytes),
+        budget::fmt_bytes(report.tensor_total)
+    );
+    println!("por token (ctx {}):", report.ctx);
+    for g in &report.groups {
+        println!(
+            "  {:<11} {:>10} en disco · {:>10} por token",
+            g.group,
+            budget::fmt_bytes(g.bytes),
+            budget::fmt_bytes(g.per_token)
+        );
+    }
+    let p = &report.per_token;
+    println!(
+        "  {:<11} {:>10} por token · KV {} · activaciones {}",
+        "total",
+        budget::fmt_bytes(p.weights_total),
+        budget::fmt_bytes(p.kv_read),
+        budget::fmt_bytes(p.activations)
+    );
+    println!(
+        "  {:<11} {:>10} por token (pesos + KV + activaciones)",
+        "todo",
+        budget::fmt_bytes(p.total)
+    );
+    if let Some(plan) = &report.plan {
+        println!("presupuesto:");
+        println!(
+            "  techo {} · residente {} = expertos {} + KV {} + activaciones {} + base {}",
+            budget::fmt_bytes(plan.budget_bytes),
+            budget::fmt_bytes(plan.resident_bytes),
+            budget::fmt_bytes(plan.expert_cache_bytes),
+            budget::fmt_bytes(plan.kv_bytes),
+            budget::fmt_bytes(plan.activation_bytes),
+            budget::fmt_bytes(plan.base_bytes)
+        );
+        if plan.fits {
+            println!(
+                "  cabe: residente {} de {} · page cache del archivo {}",
+                budget::fmt_bytes(plan.resident_bytes),
+                budget::fmt_bytes(plan.budget_bytes),
+                budget::fmt_bytes(plan.file_cached_bytes)
+            );
+            if plan.file_streamed_bytes > 0 {
+                println!(
+                    "  aviso: {} del archivo no caben y se leen de disco por pasada",
+                    budget::fmt_bytes(plan.file_streamed_bytes)
+                );
+            }
+        } else {
+            println!(
+                "  NO cabe: faltan {} (residente {} > techo {})",
+                budget::fmt_bytes(plan.shortfall_bytes),
+                budget::fmt_bytes(plan.resident_bytes),
+                budget::fmt_bytes(plan.budget_bytes)
+            );
+        }
+    }
+    println!(
+        "page cache del sistema ahora: Cached {} · MemAvailable {}",
+        budget::fmt_bytes(report.cached_bytes),
+        budget::fmt_bytes(report.available_bytes)
+    );
+    if args.tensors {
+        println!("tensores por tamaño:");
+        for t in &report.tensors {
+            println!(
+                "  {:>10}  {:<9} {}",
+                budget::fmt_bytes(t.bytes),
+                t.group,
+                t.name
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_bench(args: BenchArgs) -> ExitCode {
     let start = std::time::Instant::now();
     let mut session = match open_session(&args.file, args.ctx, None, false) {
@@ -1487,7 +1642,35 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
         }
     }
     session.model.set_expert_cache_mb(args.expert_cache_mb);
+    if args.ram_budget_mb > 0 {
+        let cfg = session.model.config().clone();
+        let file_bytes = session.model.payload_len();
+        match budget::enforce(
+            &cfg,
+            file_bytes,
+            args.ctx,
+            args.expert_cache_mb,
+            args.ram_budget_mb,
+        ) {
+            Ok(plan) => {
+                if let Some(note) = budget::thrash_note(&plan) {
+                    eprintln!("aviso: {note}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(3);
+            }
+        }
+    }
     let load_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if args.drop_page_cache {
+        budget::debug_cache("antes del vaciado");
+        if let Err(e) = session.model.drop_page_cache() {
+            eprintln!("aviso: no se pudo vaciar la page cache: {e}");
+        }
+        budget::debug_cache("después del vaciado");
+    }
     let opts = GenOptions {
         max_tokens: args.tokens,
         temperature: 0.0,
@@ -1521,6 +1704,17 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
                     moe as f64 / 1e6 / tokens as f64
                 );
             }
+            let report = budget::report(
+                &session.model,
+                args.ctx,
+                args.expert_cache_mb,
+                args.ram_budget_mb,
+            );
+            let bytes_per_token = report.per_token.weights_total;
+            let decode_gb_s = bytes_per_token as f64 * metrics.tokens_per_s / 1e9;
+            let prefill_bytes =
+                report.groups[..3].iter().map(|g| g.bytes).sum::<u64>() + report.per_token.shared;
+            let prefill_gb_s = prefill_bytes as f64 / (metrics.prefill_ms / 1000.0).max(1e-9) / 1e9;
             if args.json {
                 print_json(&serde_json::json!({
                     "load_ms": load_ms,
@@ -1528,11 +1722,32 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
                     "metrics": metrics,
                     "backend": args.backend,
                     "vulkan_cached_bytes": session.model.vulkan_cached_bytes(),
+                    "bytes_per_token": bytes_per_token,
+                    "decode_gb_s": decode_gb_s,
+                    "prefill_gb_s": prefill_gb_s,
+                    "memory": report,
                 }));
             } else {
                 println!("carga: {load_ms:.0} ms");
                 println!("respuesta: {response}");
                 println!("{}", format_metrics(&metrics));
+                println!(
+                    "[memoria] pico RSS={} · Cached={} · bytes/token={} · decode {:.2} GB/s · prefill {:.2} GB/s",
+                    budget::fmt_bytes((metrics.peak_rss_mb * 1024.0 * 1024.0) as u64),
+                    budget::fmt_bytes(report.cached_bytes),
+                    budget::fmt_bytes(bytes_per_token),
+                    decode_gb_s,
+                    prefill_gb_s,
+                );
+                if let Some(plan) = &report.plan {
+                    println!(
+                        "[presupuesto] techo {} · residente {} · page cache {} · disco {}",
+                        budget::fmt_bytes(plan.budget_bytes),
+                        budget::fmt_bytes(plan.resident_bytes),
+                        budget::fmt_bytes(plan.file_cached_bytes),
+                        budget::fmt_bytes(plan.file_streamed_bytes),
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -2458,6 +2673,7 @@ fn main() -> ExitCode {
         Command::Subs(args) => cmd_subs(args),
         Command::Chat(args) => cmd_chat(args),
         Command::Bench(args) => cmd_bench(args),
+        Command::Budget(args) => cmd_budget(args),
         Command::Route(args) => cmd_route(args),
         Command::World(args) => cmd_world(args),
         Command::Memory(args) => cmd_memory(args),

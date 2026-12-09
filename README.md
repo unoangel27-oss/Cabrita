@@ -81,6 +81,34 @@ container (`convert --worlds`/`--worlds-dir`), so a `.ukj` carries its own
 `worlds` array; without one, gpt-oss runs with the full model instead of
 borrowing the OLMoE taxonomy.
 
+### RAM budget (F4.1)
+
+`cabrita budget` reports where the bytes go, and `--ram-budget` is a hard
+ceiling checked before generating:
+
+```bash
+# tensor by tensor and per token (2.30 GB for gpt-oss p8_p)
+./target/release/cabrita budget out/gpt-oss-20b-p8_p.ukj --ctx 512 \
+  --expert-cache-mb 4096 --tensors
+
+# 4 GB of expert cache does not fit in 2 GB: exits 3 and says how much is missing
+./target/release/cabrita bench out/gpt-oss-20b-p8_p.ukj --tokens 1 --ctx 512 \
+  --expert-cache-mb 4096 --ram-budget 2048
+
+# streaming does fit, with a warning about the part read from disk
+./target/release/cabrita bench out/gpt-oss-20b-p8_p.ukj --tokens 16 --ctx 512 \
+  --expert-cache-mb 0 --ram-budget 2048
+
+# real cold ceiling: evict the .ukj from page cache first (no root needed)
+CABRITA_DEBUG_CACHE=1 ./target/release/cabrita bench out/gpt-oss-20b-p8_p.ukj \
+  --tokens 48 --ctx 512 --expert-cache-mb 4096 --drop-page-cache
+```
+
+`bench` now prints peak RSS **and** system `Cached` next to bytes/token and
+effective GB/s. Cold measurement: 4.38 → 3.94 tok/s (cache 4 GB) and
+1.34 GB peak RSS with 3.46 tok/s streaming; details and the byte table in
+[fase4-presupuesto-ram.md](docs/fase4-presupuesto-ram.md).
+
 ### Router
 
 ```bash

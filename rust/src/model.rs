@@ -524,6 +524,7 @@ pub struct PartData {
     pub mmap: Mmap,
     pub payload_offset: usize,
     pub payload_len: u64,
+    pub path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,6 +885,7 @@ impl OlmoeModel {
                 mmap,
                 payload_offset: part_files[i].container.payload_offset as usize,
                 payload_len: part_files[i].container.payload_len,
+                path: pp.clone(),
             });
         }
 
@@ -965,6 +967,38 @@ impl OlmoeModel {
 
     pub fn payload_len(&self) -> u64 {
         self.parts.iter().map(|p| p.payload_len).sum()
+    }
+
+    pub fn part_paths(&self) -> Vec<&std::path::Path> {
+        self.parts.iter().map(|p| p.path.as_path()).collect()
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.ukj.header.model.id
+    }
+
+    /// Expulsa de la page cache las páginas de todas las partes del modelo.
+    ///
+    /// No necesita privilegios: usa `MADV_DONTNEED` sobre los mapeos y
+    /// `POSIX_FADV_DONTNEED` sobre los descriptores. Sirve para medir el techo
+    /// real en frío (F4.1) y para que un `--ram-budget` estricto empiece desde
+    /// un estado conocido.
+    pub fn drop_page_cache(&self) -> Result<()> {
+        for part in &self.parts {
+            #[cfg(unix)]
+            unsafe {
+                madvise_range(
+                    part.mmap.as_ptr() as *mut std::ffi::c_void,
+                    part.mmap.len(),
+                    MADV_DONTNEED,
+                );
+                use std::os::unix::io::AsRawFd;
+                if let Ok(file) = std::fs::File::open(&part.path) {
+                    libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn density(&self) -> &str {

@@ -213,7 +213,10 @@ unsafe fn dot_f32(row: &[u8], x: &[f32], cols: usize) -> f32 {
     }
     let mut s = hsum(acc);
     while i < cols {
-        s += *w.add(i) * *xp.add(i);
+        // row puede venir desalineada (subslice de bytes): leer f32 en crudo
+        // desde ahí es UB y en debug truena con "misaligned pointer".
+        let wi = f32::from_ne_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+        s += wi * *xp.add(i);
         i += 1;
     }
     s

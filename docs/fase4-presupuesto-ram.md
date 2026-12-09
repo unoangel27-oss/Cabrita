@@ -50,11 +50,11 @@ El presupuesto distingue dos cosas, porque el RSS solo no cuenta la verdad:
 Ejemplos reales con `--ram-budget 2048`:
 
 ```
-caché 4096 MB → error: no cabe en --ram-budget 2048 MB: faltan 2223 MB
-                (residente 4271 MB = expertos 4096 + KV 48 + activaciones 63 + base 64)   [exit 3]
+caché 4096 MB → error: no cabe en --ram-budget 2048 MB: faltan 2228 MB
+                (residente 4276 MB = expertos 4096 + KV 51 + activaciones 66 + base 64)   [exit 3]
 
 caché 0 MB    → aviso: el archivo no cabe entero en --ram-budget:
-                1.97 GB en page cache, 9.64 GB desde disco por pasada                  [continúa]
+                1.87 GB en page cache, 9.74 GB desde disco por pasada                  [continúa]
 ```
 
 Es la semántica honesta: 4 GB de caché no caben en 2 GB, pero streaming sí cabe

@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::container::{read_container, Container};
 use crate::error::{Error, Result};
-use crate::format::{validate_header, Header, ALIGN, MAGIC, SUBS_MAGIC, SUBS_VERSION, VERSION};
+use crate::format::{
+    validate_header, validate_subtree_index, Header, ALIGN, MAGIC, SUBS_MAGIC, SUBS_VERSION,
+    VERSION,
+};
 
 #[derive(Debug, Clone)]
 pub struct UkjFile {
@@ -19,6 +22,15 @@ impl UkjFile {
         let header: Header = serde_json::from_slice(&container.header_bytes)
             .map_err(|e| Error::new(format!("{}: cabecera JSON inválida: {e}", path.display())))?;
         validate_header(&header, container.payload_len)?;
+        if !header.densities.subtrees.is_empty() {
+            // El tamaño del índice se mide sobre la cabecera tal como se
+            // escribió; solo hace falta el parseo crudo si hay subárboles.
+            let raw: serde_json::Value =
+                serde_json::from_slice(&container.header_bytes).map_err(|e| {
+                    Error::new(format!("{}: cabecera JSON inválida: {e}", path.display()))
+                })?;
+            validate_subtree_index(&header, &raw)?;
+        }
         Ok(Self { container, header })
     }
 

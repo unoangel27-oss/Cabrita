@@ -34,6 +34,7 @@ from .format import (
     resolve_density_map,
     read_exact,
     slugify,
+    strip_density_subtrees,
     tensor_role,
     utc_now,
     validate_header,
@@ -601,19 +602,22 @@ def fill_subtree_index_bytes(header: Dict[str, Any]) -> None:
     subtrees = header.get("densities", {}).get("subtrees")
     if not subtrees:
         return
+    # rol → subárbol que lo posee, con la misma precedencia que la validación:
+    # un selector de rol exacto gana sobre los grupos `dense`/`experts`.
+    owner: Dict[str, tuple[int, str]] = {}
     for st in subtrees:
-        covered = set()
         for selector in st["roles"]:
-            covered.update(DENSITY_ROLE_SELECTORS[selector])
-        total = 0
-        for entry in header["tensors"]:
-            if tensor_role(entry["name"]) in covered:
-                total += len(
-                    json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode(
-                        "utf-8"
-                    )
-                )
-        st["index_bytes"] = total
+            specificity = 0 if selector in ("dense", "experts") else 1
+            for role in DENSITY_ROLE_SELECTORS[selector]:
+                if role not in owner or specificity > owner[role][0]:
+                    owner[role] = (specificity, st["id"])
+    totals: Dict[str, int] = {st["id"]: 0 for st in subtrees}
+    for entry in header["tensors"]:
+        hit = owner.get(tensor_role(entry["name"]))
+        if hit:
+            totals[hit[1]] += len(json_bytes(entry))
+    for st in subtrees:
+        st["index_bytes"] = totals[st["id"]]
 
 
 def convert_gguf(
@@ -869,6 +873,13 @@ def split_ukj(
         part_header["partes"] = partes
         part_header["parte"] = k
         part_header["tensors"] = local_tensors
+        # Cada parte describe un subconjunto: los recuentos/índice de los
+        # subárboles del archivo completo ya no valen. Las densidades por
+        # tensor se conservan.
+        part_header["densities"] = dict(header.get("densities", {}))
+        if header.get("architecture"):
+            part_header["architecture"] = dict(header["architecture"])
+        strip_density_subtrees(part_header)
         local_names = {t["name"] for t in local_tensors}
         local_routes = []
         for route in header.get("routes", []):

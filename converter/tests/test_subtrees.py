@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 
 from ukj_convert.container import open_ukj
-from ukj_convert.convert import convert_gguf
+from ukj_convert.convert import convert_gguf, split_ukj
 from ukj_convert.format import (
     UkjError,
     parse_density_map,
@@ -19,6 +20,12 @@ from ukj_convert.format import (
 )
 
 from .fixture import write_tiny_gguf
+
+TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if TOOLS not in sys.path:
+    sys.path.insert(0, TOOLS)
+
+from tools.resplit_density import resplit  # noqa: E402
 
 
 class TestSubtreeDensity(unittest.TestCase):
@@ -122,6 +129,54 @@ class TestSubtreeDensity(unittest.TestCase):
         with self.assertRaises(UkjError) as ctx:
             validate_header(header)
         self.assertIn("el manifiesto declara attention=p1_p", str(ctx.exception))
+
+    def test_subtree_without_coverage_is_rejected(self) -> None:
+        _, ukj = self.convert("mapped.ukj", density_map="attention=p2_p,dense=p1_p")
+        header = json.loads(json.dumps(ukj.header))
+        header["densities"]["subtrees"].append(
+            {"id": "sin-expertos", "code": "p1_p", "roles": ["expert"],
+             "tensors": 0, "subs": 0, "index_bytes": 0}
+        )
+        with self.assertRaises(UkjError) as ctx:
+            validate_header(header)
+        self.assertIn("no cubre ningún tensor", str(ctx.exception))
+
+    def test_index_bytes_must_match_measured(self) -> None:
+        _, ukj = self.convert("mapped.ukj", density_map="attention=p2_p,dense=p1_p")
+        header = json.loads(json.dumps(ukj.header))
+        header["densities"]["subtrees"][0]["index_bytes"] += 1
+        with self.assertRaises(UkjError) as ctx:
+            validate_header(header)
+        self.assertIn("bytes de índice", str(ctx.exception))
+
+    def test_resplit_drops_subtree_declarations(self) -> None:
+        result, ukj = self.convert(
+            "mapped.ukj", density_map="attention=p2_p,dense=p1_p"
+        )
+        out = os.path.join(self.tmp, "resplit-p3.ukj")
+        report = resplit(result["output"], "p3_p", out)
+        self.assertEqual(report["payload_sha256"], ukj.payload_sha256)
+        rewritten = open_ukj(out, verify_payload=True, verify_trailer=True)
+        self.assertNotIn("subtrees", rewritten.header["densities"])
+        self.assertNotIn(
+            "density_by_role", rewritten.header.get("architecture") or {}
+        )
+        self.assertEqual(rewritten.header["densities"]["default"], "p3_p")
+
+    def test_split_parts_drop_subtree_declarations(self) -> None:
+        result, _ = self.convert(
+            "mapped.ukj", density_map="attention=p2_p,dense=p1_p"
+        )
+        parts = split_ukj(
+            result["output"], 2, os.path.join(self.tmp, "partes")
+        )
+        self.assertEqual(len(parts), 2)
+        for part in parts:
+            header = open_ukj(part, verify_payload=True).header
+            self.assertNotIn("subtrees", header["densities"])
+            self.assertNotIn(
+                "density_by_role", header.get("architecture") or {}
+            )
 
 
 if __name__ == "__main__":

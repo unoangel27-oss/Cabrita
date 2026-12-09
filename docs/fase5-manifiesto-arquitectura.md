@@ -153,8 +153,13 @@ toca la precisión ni el payload.
 3. Cada tensor de un rol cubierto declara exactamente el `code` del subárbol;
    si no, `tensor '<nombre>' del subárbol '<id>': densidad <real> no coincide
    con la declarada <code> (<n> subparámetros)`.
-4. `tensors` y `subs` declarados (si no son 0) deben coincidir con los reales.
-5. `architecture.density_by_role` debe coincidir con el subárbol que cubre cada
+4. Todo subárbol declarado cubre al menos un tensor: `tensors=0` o el campo
+   ausente se rechazan con `subárbol '<id>': no cubre ningún tensor`.
+5. `tensors` y `subs` declarados (si no son 0) deben coincidir con los reales.
+6. `index_bytes` debe coincidir con el tamaño medido de las entradas de tensor
+   en la cabecera escrita; si no,
+   `subárbol '<id>': declara <X> bytes de índice y mide <Y>`.
+7. `architecture.density_by_role` debe coincidir con el subárbol que cubre cada
    rol; si el rol tiene tensores y ningún subárbol lo cubre, se rechaza.
 
 ## Medición (real, no estimada)
@@ -210,6 +215,11 @@ Lectura honesta:
 ./bin/ukj-convert convert out/tiny-olmoe.gguf -o out/tiny-olmoe-subtrees.ukj \
     --density-map "experts=p8_p,dense=p1_p" --no-subs --force
 
+# reesplit uniforme y sharding retiran subtrees/density_by_role: sus recuentos
+# e índice describían el archivo completo, no la densidad nueva ni una parte
+python3 converter/tools/resplit_density.py out/tiny-olmoe-subtrees.ukj \
+    --density p3_p --out out/tiny-olmoe-p3_p.ukj
+
 # validación y benchmark
 ./rust/target/release/cabrita verify out/tiny-olmoe-subtrees.ukj
 ./rust/target/release/cabrita loadbench out/olmoe-q2_k-p*.ukj \
@@ -220,6 +230,7 @@ cargo test --quiet --manifest-path rust/Cargo.toml
 python3 -m unittest discover -s converter/tests -t .
 ```
 
-Tests: 67 de librería + 4 CLI + 27 de integración (98 en Rust) y 41 en Python.
+Tests: 69 de librería + 4 CLI + 28 de integración (101 en Rust) y 45 en Python.
 Los nuevos cubren clasificación de roles, precedencia de selectores, payload
-idéntico, rechazo de subárboles incoherentes y `loadbench`.
+idéntico, rechazo de subárboles incoherentes o sin cobertura, índice medido,
+`loadbench`, y que reesplit/sharding retiran las declaraciones de subárbol.

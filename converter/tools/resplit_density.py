@@ -4,6 +4,10 @@
 `p_p` solo reparte cada tensor en subparámetros: el payload es idéntico. Este
 tool reescribe la cabecera y copia el payload, útil para el experimento de
 degradación p1_p…p12_p sin repetir la conversión desde GGUF.
+
+El resultado es uniforme: si el origen declara densidad por subárbol (F5.2),
+se retiran `densities.subtrees` y `architecture.density_by_role`, porque sus
+recuentos e índice describen los cortes anteriores.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from ukj_convert.format import (  # noqa: E402
     density_code,
     parse_density,
     plan_subs,
+    strip_density_subtrees,
     validate_header,
 )
 
@@ -54,6 +59,9 @@ def resplit(src: str, density: str, out: str | None = None) -> Dict[str, Any]:
     densities["default"] = code
     densities["declarations"] = [{"scope": "model", "code": code}]
     densities["allowed"] = ALLOWED_DENSITIES + EXPERIMENTAL_DENSITIES
+    # El reesplit deja una densidad uniforme: los subárboles de F5.2 ya no
+    # describen los `subs` nuevos y su índice medido tampoco.
+    strip_density_subtrees(header)
 
     subs_total = 0
     for tensor in header["tensors"]:

@@ -417,6 +417,22 @@ def density_for_role(
     return density_map.get(selector, default) if selector else default
 
 
+def strip_density_subtrees(header: Dict[str, Any]) -> None:
+    """Retira densidades por subárbol y su mapa de roles.
+
+    Se usa cuando la densidad deja de ser la del archivo original (reesplit
+    uniforme) o cuando la cabecera describe solo una parte de los tensores
+    (sharding): los recuentos y el índice medido ya no representan el archivo.
+    Las densidades por tensor siguen siendo válidas por sí solas.
+    """
+    densities = header.get("densities")
+    if isinstance(densities, dict):
+        densities.pop("subtrees", None)
+    architecture = header.get("architecture")
+    if isinstance(architecture, dict):
+        architecture.pop("density_by_role", None)
+
+
 def validate_subtrees(header: Dict[str, Any]) -> None:
     """Densidad por subárbol (F5.2): misma regla que el runtime Rust.
 
@@ -466,7 +482,7 @@ def validate_subtrees(header: Dict[str, Any]) -> None:
             )
         owner[role] = (cands[0][1], cands[0][2])
 
-    counts: Dict[str, tuple[int, int]] = {}
+    counts: Dict[str, tuple[int, int, int]] = {}
     for t in header.get("tensors") or []:
         if not isinstance(t, dict):
             continue
@@ -487,13 +503,23 @@ def validate_subtrees(header: Dict[str, Any]) -> None:
                 f"no coincide con la declarada {code} "
                 f"({len(t.get('subs') or [])} subparámetros)"
             )
-        n, s = counts.get(sid, (0, 0))
-        counts[sid] = (n + 1, s + len(t.get("subs") or []))
+        n, s, idx = counts.get(sid, (0, 0, 0))
+        counts[sid] = (
+            n + 1,
+            s + len(t.get("subs") or []),
+            idx + len(json_bytes(t)),
+        )
     for st in subtrees:
         sid = st["id"]
-        n, s = counts.get(sid, (0, 0))
+        n, s, idx = counts.get(sid, (0, 0, 0))
+        if n == 0:
+            raise UkjError(
+                f"subárbol '{sid}': no cubre ningún tensor "
+                f"(roles: {', '.join(str(r) for r in st['roles'])})"
+            )
         declared_t = st.get("tensors") or 0
         declared_s = st.get("subs") or 0
+        declared_idx = st.get("index_bytes") or 0
         if declared_t and declared_t != n:
             raise UkjError(
                 f"subárbol '{sid}': declara {declared_t} tensores y tiene {n}"
@@ -501,6 +527,11 @@ def validate_subtrees(header: Dict[str, Any]) -> None:
         if declared_s and declared_s != s:
             raise UkjError(
                 f"subárbol '{sid}': declara {declared_s} subparámetros y tiene {s}"
+            )
+        if declared_idx != idx:
+            raise UkjError(
+                f"subárbol '{sid}': declara {declared_idx} bytes de índice y "
+                f"mide {idx}"
             )
 
     arch = header.get("architecture") or {}

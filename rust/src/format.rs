@@ -606,11 +606,10 @@ pub fn validate_header(header: &Header, payload_len: u64) -> Result<()> {
     Ok(())
 }
 
-/// Valida la densidad por subárbol (F5.2) y su coherencia con los
-/// subparámetros reales de cada tensor y con el manifiesto de arquitectura.
-fn validate_subtrees(header: &Header) -> Result<()> {
-    // Candidatos por rol: (especificidad, id del subárbol, densidad). Los
-    // selectores de rol exacto ganan sobre los grupos `dense`/`experts`.
+/// Rol → (subárbol, densidad) que lo posee. Los selectores de rol exacto
+/// ganan sobre los grupos `dense`/`experts`; dos subárboles con la misma
+/// especificidad sobre un rol son un error.
+fn subtree_owners(header: &Header) -> Result<std::collections::HashMap<&str, (&str, &str)>> {
     let mut candidates: std::collections::HashMap<&str, Vec<(u8, &str, &str)>> =
         std::collections::HashMap::new();
     let mut ids: HashSet<&str> = HashSet::new();
@@ -660,6 +659,13 @@ fn validate_subtrees(header: &Header) -> Result<()> {
         }
         owner.insert(role, (cands[0].1, cands[0].2));
     }
+    Ok(owner)
+}
+
+/// Valida la densidad por subárbol (F5.2) y su coherencia con los
+/// subparámetros reales de cada tensor y con el manifiesto de arquitectura.
+fn validate_subtrees(header: &Header) -> Result<()> {
+    let owner = subtree_owners(header)?;
 
     // Cada tensor de un rol cubierto debe declarar exactamente esa densidad.
     let mut counts: std::collections::HashMap<&str, (usize, usize)> =
@@ -687,6 +693,13 @@ fn validate_subtrees(header: &Header) -> Result<()> {
     }
     for st in &header.densities.subtrees {
         let (n_tensors, n_subs) = counts.get(st.id.as_str()).copied().unwrap_or((0, 0));
+        if n_tensors == 0 {
+            return Err(Error::new(format!(
+                "subárbol '{}': no cubre ningún tensor (roles: {})",
+                st.id,
+                st.roles.join(", ")
+            )));
+        }
         if st.tensors != 0 && st.tensors != n_tensors {
             return Err(Error::new(format!(
                 "subárbol '{}': declara {} tensores y tiene {n_tensors}",
@@ -728,6 +741,42 @@ fn validate_subtrees(header: &Header) -> Result<()> {
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Valida los `index_bytes` declarados contra el tamaño real de las entradas
+/// de tensor en la cabecera JSON original. Se mide sobre los bytes escritos
+/// (claves ordenadas y JSON compacto), no sobre una reserialización tipada.
+pub fn validate_subtree_index(header: &Header, raw: &serde_json::Value) -> Result<()> {
+    if header.densities.subtrees.is_empty() {
+        return Ok(());
+    }
+    let owner = subtree_owners(header)?;
+    let Some(list) = raw.get("tensors").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    let mut measured: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for entry in list {
+        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some((id, _)) = owner.get(density_role(name)).copied() else {
+            continue;
+        };
+        let bytes = serde_json::to_vec(entry)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        *measured.entry(id).or_insert(0) += bytes;
+    }
+    for st in &header.densities.subtrees {
+        let actual = measured.get(st.id.as_str()).copied().unwrap_or(0);
+        if st.index_bytes != actual {
+            return Err(Error::new(format!(
+                "subárbol '{}': declara {} bytes de índice y mide {actual}",
+                st.id, st.index_bytes
+            )));
         }
     }
     Ok(())
@@ -794,8 +843,8 @@ mod tests {
         assert_eq!(density_role("blk.0.weight.c12"), "other");
     }
 
-    fn subtree_header(subtrees: serde_json::Value, density: &str) -> Header {
-        serde_json::from_value(json!({
+    fn subtree_header_json(subtrees: serde_json::Value, density: &str) -> serde_json::Value {
+        json!({
             "format": "UKJ",
             "version": 1,
             "model": {"id": "m"},
@@ -815,8 +864,11 @@ mod tests {
                 "subs": [{"index": 0, "row_start": 0, "row_count": 0,
                           "byte_offset": 0, "nbytes": 8}]
             }]
-        }))
-        .unwrap()
+        })
+    }
+
+    fn subtree_header(subtrees: serde_json::Value, density: &str) -> Header {
+        serde_json::from_value(subtree_header_json(subtrees, density)).unwrap()
     }
 
     fn coherent_subtree() -> serde_json::Value {
@@ -843,12 +895,13 @@ mod tests {
     #[test]
     fn subtree_density_specific_selector_wins_over_group() {
         let trees = json!([
-            {"id": "attention", "code": "p2_p", "roles": ["attention"]},
+            {"id": "embedding", "code": "p1_p", "roles": ["embedding"]},
             {"id": "dense", "code": "p1_p", "roles": ["dense"]}
         ]);
         let h = subtree_header(trees, "p1_p");
-        // El tensor es embedding: lo cubre `dense`, no `attention`.
-        validate_header(&h, 64).unwrap();
+        // El rol exacto `embedding` gana sobre el grupo `dense`, que lo cubre.
+        let owners = subtree_owners(&h).unwrap();
+        assert_eq!(owners["embedding"].0, "embedding");
     }
 
     #[test]
@@ -860,6 +913,27 @@ mod tests {
         let h = subtree_header(trees, "p1_p");
         let err = validate_header(&h, 64).unwrap_err().to_string();
         assert!(err.contains("cubierto por los subárboles"), "{err}");
+    }
+
+    #[test]
+    fn subtree_density_rejects_no_coverage() {
+        let trees = json!([{"id": "x", "code": "p1_p", "roles": ["attention"]}]);
+        let h = subtree_header(trees, "p1_p");
+        let err = validate_header(&h, 64).unwrap_err().to_string();
+        assert!(err.contains("no cubre ningún tensor"), "{err}");
+    }
+
+    #[test]
+    fn subtree_index_must_match_measured() {
+        let raw = subtree_header_json(coherent_subtree(), "p1_p");
+        let mut h: Header = serde_json::from_value(raw.clone()).unwrap();
+        let measured = serde_json::to_vec(&raw["tensors"][0]).unwrap().len() as u64;
+        h.densities.subtrees[0].index_bytes = measured;
+        validate_subtree_index(&h, &raw).unwrap();
+
+        h.densities.subtrees[0].index_bytes = measured + 1;
+        let err = validate_subtree_index(&h, &raw).unwrap_err().to_string();
+        assert!(err.contains("bytes de índice"), "{err}");
     }
 
     #[test]

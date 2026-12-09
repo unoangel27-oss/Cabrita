@@ -1311,7 +1311,7 @@ fn fixture_with_manifest(dir: &Path, name: &str, scale: f64) -> PathBuf {
 
 /// Copia `tiny-olmoe-continue.ukj` declarando densidad por subárbol (F5.2):
 /// expertos p8_p y densos p1_p, con los recuentos reales del fixture.
-fn fixture_with_subtrees(dir: &Path, name: &str, corrupt: bool) -> PathBuf {
+fn fixture_with_subtrees(dir: &Path, name: &str, corrupt: &str) -> PathBuf {
     let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
     let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
     let header_start = 88;
@@ -1320,26 +1320,34 @@ fn fixture_with_subtrees(dir: &Path, name: &str, corrupt: bool) -> PathBuf {
     let payload = bytes[header_start + header_len..bytes.len() - 32].to_vec();
 
     // Agrupa por rol; el fixture mezcla p1_p (cortes continued) y p8_p.
-    let mut roles: std::collections::BTreeMap<&str, (Option<String>, usize, usize)> =
+    // `index_bytes` se mide sobre cada entrada, igual que el conversor.
+    let mut roles: std::collections::BTreeMap<&str, (Option<String>, usize, usize, u64)> =
         std::collections::BTreeMap::new();
     for t in header["tensors"].as_array().unwrap() {
         let role = cabrita::format::density_role(t["name"].as_str().unwrap());
         let code = t["density"].as_str().map(|s| s.to_string());
         let subs = t["subs"].as_array().map(|s| s.len()).unwrap_or(0);
-        let slot = roles.entry(role).or_insert((code.clone(), 0, 0));
+        let bytes = serde_json::to_vec(t).unwrap().len() as u64;
+        let slot = roles.entry(role).or_insert((code.clone(), 0, 0, 0));
         if slot.0 != code {
             slot.0 = None; // densidad mixta: no se declara subárbol
         }
         slot.1 += 1;
         slot.2 += subs;
+        slot.3 += bytes;
     }
     let mut subtrees = Vec::new();
-    for (role, (code, tensors, subs)) in roles {
+    for (role, (code, tensors, subs, index_bytes)) in roles {
         let Some(code) = code else { continue };
-        let code = if role == "expert" && corrupt {
+        let code = if role == "expert" && corrupt == "code" {
             "p1_p".to_string()
         } else {
             code
+        };
+        let index_bytes = if corrupt == "index" && role == "expert" {
+            index_bytes + 1
+        } else {
+            index_bytes
         };
         subtrees.push(serde_json::json!({
             "id": role,
@@ -1347,7 +1355,7 @@ fn fixture_with_subtrees(dir: &Path, name: &str, corrupt: bool) -> PathBuf {
             "roles": [role],
             "tensors": tensors,
             "subs": subs,
-            "index_bytes": 0,
+            "index_bytes": index_bytes,
         }));
     }
     header["densities"]["subtrees"] = serde_json::Value::Array(subtrees);
@@ -1359,7 +1367,7 @@ fn fixture_with_subtrees(dir: &Path, name: &str, corrupt: bool) -> PathBuf {
 #[test]
 fn cli_subtree_density_validates_and_loads() {
     let dir = tempdir().unwrap();
-    let path = fixture_with_subtrees(dir.path(), "tiny-subtrees.ukj", false);
+    let path = fixture_with_subtrees(dir.path(), "tiny-subtrees.ukj", "");
 
     let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
         .args(["verify", path.to_str().unwrap(), "--quick", "--json"])
@@ -1402,7 +1410,7 @@ fn cli_subtree_density_validates_and_loads() {
 #[test]
 fn cli_incoherent_subtree_density_is_refused() {
     let dir = tempdir().unwrap();
-    let path = fixture_with_subtrees(dir.path(), "tiny-bad-subtrees.ukj", true);
+    let path = fixture_with_subtrees(dir.path(), "tiny-bad-subtrees.ukj", "code");
 
     let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
         .args(["inspect", path.to_str().unwrap()])
@@ -1411,6 +1419,21 @@ fn cli_incoherent_subtree_density_is_refused() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("no coincide con la declarada"), "{err}");
+    assert!(err.contains("subárbol"), "{err}");
+}
+
+#[test]
+fn cli_incoherent_subtree_index_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_subtrees(dir.path(), "tiny-bad-index.ukj", "index");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["inspect", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("bytes de índice"), "{err}");
     assert!(err.contains("subárbol"), "{err}");
 }
 

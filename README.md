@@ -275,6 +275,26 @@ scripts de empaquetado pueden reincorporarse.
 
 CPU is the default backend; Vulkan is opt-in.
 
+## Charts
+
+Measured metrics exported as images (PNG, 200 dpi, no overlaps) from
+`benchmarks/results/*.json` and `docs/*.md`. Every chart states its own
+source; no estimated numbers.
+
+OLMoE (reference test model):
+
+![OLMoE quality per density](docs/graficas/olmoe_01-calidad.png)
+
+![OLMoE load latency and index size per density](docs/graficas/olmoe_02-rendimiento.png)
+
+gpt-oss-20b:
+
+![gpt-oss evolution of the conversion](docs/graficas/gpt-oss_01-evolucion.png)
+
+![gpt-oss speed vs peak RAM](docs/graficas/gpt-oss_02-velocidad-vs-ram.png)
+
+![gpt-oss bytes per token](docs/graficas/gpt-oss_03-bytes-por-token.png)
+
 ## Layout
 
 - `converter/ukj_convert/`: GGUF reader, UKJ container, converter, `.subs`, CLI.
@@ -285,6 +305,7 @@ CPU is the default backend; Vulkan is opt-in.
 - `worlds/olmoe.json`: 8-world taxonomy with examples and per-layer expert
   measurements.
 - `docs/formato-ukj-v1.md`: binary layout, checksums, CLI and results.
+- `docs/graficas/`: metric charts exported as PNG (see "Charts").
 - `spec/`: functional specification.
 - `rust/tests/fixtures/`: tiny fixtures used by the test suite.
 

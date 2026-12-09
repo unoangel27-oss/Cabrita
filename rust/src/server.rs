@@ -711,7 +711,7 @@ fn status_json(state: &ServerState) -> Value {
         "hidden": cfg.hidden, "layers": cfg.layers, "heads": cfg.heads,
         "kv_heads": cfg.kv_heads, "experts": cfg.experts, "top_k": cfg.top_k,
         "ctx": session.cache.capacity(),
-        "rss_mb": rss_bytes() as f64 / (1024.0 * 1024.0),
+        "rss_mb": rss_bytes() as f64 / 1e6,
         "uptime_s": state.started.elapsed().as_secs(),
         "models": state.model_names(),
         "default_model": state.default_model,

@@ -16,7 +16,7 @@ fn main() {
         "abierto en {:.1} ms · densidad {} · {:.1} MB RSS",
         t_open.elapsed().as_secs_f64() * 1000.0,
         model.density(),
-        rss_bytes() as f64 / 1048576.0
+        rss_bytes() as f64 / 1e6
     );
     let cfg = model.config().clone();
     println!(
@@ -51,7 +51,7 @@ fn main() {
         tokens.len(),
         ms,
         tokens.len() as f64 / (ms / 1000.0),
-        rss_bytes() as f64 / 1048576.0
+        rss_bytes() as f64 / 1e6
     );
     let mut order: Vec<usize> = (0..logits.len()).collect();
     order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());

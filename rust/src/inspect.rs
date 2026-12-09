@@ -5,18 +5,21 @@ use serde_json::{json, Value};
 use crate::reader::UkjFile;
 use crate::subs::SubsStatus;
 
+/// Bytes en unidades decimales (1 GB = 1000 MB), igual que `budget::fmt_bytes`
+/// y que la documentación. Antes dividía por 1024 y etiquetaba el resultado
+/// como "GB": el mismo manifiesto mostraba 2,14 GB aquí y 2,30 GB en `budget`.
 fn fmt_bytes(n: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut value = n as f64;
     for u in units {
-        if value < 1024.0 || u == "TB" {
+        if value < 1000.0 || u == "TB" {
             return if u == "B" {
                 format!("{n} B")
             } else {
                 format!("{value:.2} {u}")
             };
         }
-        value /= 1024.0;
+        value /= 1000.0;
     }
     format!("{n} B")
 }

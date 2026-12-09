@@ -868,13 +868,15 @@ fn cmd_subs(args: SubsArgs) -> ExitCode {
     }
 }
 
+/// Bytes en unidades decimales (1 GB = 1000 MB), como budget::fmt_bytes y la
+/// documentación; dividir por 1024 etiquetando "GB" mostraba GiB.
 fn format_bytes(bytes: f64) -> String {
-    if bytes >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.2} GB", bytes / (1024.0 * 1024.0 * 1024.0))
-    } else if bytes >= 1024.0 * 1024.0 {
-        format!("{:.1} MB", bytes / (1024.0 * 1024.0))
-    } else if bytes >= 1024.0 {
-        format!("{:.1} KB", bytes / 1024.0)
+    if bytes >= 1e9 {
+        format!("{:.2} GB", bytes / 1e9)
+    } else if bytes >= 1e6 {
+        format!("{:.1} MB", bytes / 1e6)
+    } else if bytes >= 1e3 {
+        format!("{:.1} KB", bytes / 1e3)
     } else {
         format!("{bytes:.0} B")
     }
@@ -900,8 +902,8 @@ fn format_metrics(m: &TurnMetrics) -> String {
         m.tokens_per_s,
         m.ttft_ms,
         m.latency_ms / 1000.0,
-        format_bytes(m.rss_mb * 1024.0 * 1024.0),
-        format_bytes(m.peak_rss_mb * 1024.0 * 1024.0),
+        format_bytes(m.rss_mb * 1e6),
+        format_bytes(m.peak_rss_mb * 1e6),
         format_bytes(m.kv_cache_mb * 1024.0 * 1024.0),
         m.ctx_used,
         m.ctx_capacity,
@@ -1767,7 +1769,7 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
                 println!("{}", format_metrics(&metrics));
                 println!(
                     "[memoria] pico RSS={} · Cached={} · bytes/token={} · decode {:.2} GB/s · prefill {:.2} GB/s",
-                    budget::fmt_bytes((metrics.peak_rss_mb * 1024.0 * 1024.0) as u64),
+                    budget::fmt_bytes((metrics.peak_rss_mb * 1e6) as u64),
                     budget::fmt_bytes(report.cached_bytes),
                     budget::fmt_bytes(bytes_per_token),
                     decode_gb_s,

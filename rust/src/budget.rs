@@ -12,7 +12,10 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::model::{OlmoeConfig, OlmoeModel};
 
-pub const MB: u64 = 1024 * 1024;
+/// MB decimal (1 GB = 1000 MB), la regla de unidades del proyecto. Dividir por
+/// 1024² hacía que `--ram-budget 2048` fuera en realidad 2.147483648 bytes y
+/// el techo se mostrara como "2,15 GB" en vez de 2,05 GB.
+pub const MB: u64 = 1_000_000;
 /// Coste fijo aproximado del binario, tokenizador y estructuras del motor.
 pub const BASE_OVERHEAD: u64 = 64 * MB;
 

@@ -334,7 +334,7 @@ F32/F16/Q2_K/Q3_K/Q6_K against CPU with a maximum relative difference of
   returns world `codigo` at **89.0%**, the figure used in the chat capture.
 - Memory (measured with `/usr/bin/time -v`): full model 1.39 GB (1.48 GB with
   streaming); automatic routed chat with the Código route (16 experts/layer)
-  817–819 MB. A single world maps about 774 MB of the 2.39 GB payload (31.7%);
+  817–819 MB. A single world maps about 812 MB of the 2.56 GB payload (31.7%);
   routes with more experts per layer use more memory.
 - `continue parameter`: 5 irregular norms → 20 independent parameters,
   reassembled at load time and exercised with real chat on the tiny fixture.

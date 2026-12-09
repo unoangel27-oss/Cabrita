@@ -529,7 +529,7 @@ The eight containers are valid and share the payload `25e12a6e…e0acee02`; the 
     conversions table above, whose header lists `p1_p`…`p12_p`; the payload
     SHA-256 is the same.
 
-The spread in tokens/s (2.61–2.93) and TTFT (7.7–9.9 s) is run-to-run noise on the same CPU: all four models do the same arithmetic over the same payload. RSS stays at 2.12 GB because the whole 2.39 GB payload is mapped and touched during the three prompts. `q*` and `p_p` are independent: `q*` fixes the bits per weight, `p_p` fixes how many subparameters each tensor is cut into.
+The spread in tokens/s (2.61–2.93) and TTFT (7.7–9.9 s) is run-to-run noise on the same CPU: all four models do the same arithmetic over the same payload. RSS stays at 2.12 GB because the whole 2.56 GB payload is mapped and touched during the three prompts. `q*` and `p_p` are independent: `q*` fixes the bits per weight, `p_p` fixes how many subparameters each tensor is cut into.
 
 ### Router and routes
 
@@ -541,7 +541,7 @@ Taxonomy of 8 worlds in `worlds/olmoe.json` (code, math, cooking, travel, health
 | Query "write a Python function…" | world `codigo`, p=88.2% |
 | Query "rust error" | world `codigo`, p=89.0% |
 | Nonsensical query | incomplete mode, similarity 0.05 |
-| World plan (16 experts/layer) | 774.3 MB of 2.39 GB = 31.7% |
+| World plan (16 experts/layer) | 811.9 MB of 2.56 GB = 31.7% |
 | RAM after loading the plan | 28.2 MB → 840.2 MB |
 | Plan download | 840.2 MB → 63.5 MB |
 | Chat restricted to `codigo` | RSS 817 MB (vs 1.39 GB full) |

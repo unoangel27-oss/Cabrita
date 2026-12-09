@@ -123,7 +123,7 @@ toca la precisión ni el payload.
 | `densities.subtrees` | Lista opcional de subárboles: `id`, `code` (`pX_p`), `roles` (selectores), `tensors`, `subs` e `index_bytes`. |
 | `architecture.density_by_role` | Mapa rol → densidad. El manifiesto F5.1 y los subárboles deben coincidir. |
 | Roles | `expert`, `attention`, `router`, `shared`, `embedding`, `output`, `norm`, `other`. Los selectores `experts` y `dense` agrupan roles; un selector exacto gana sobre el grupo. |
-| Conversor | `--density-map "experts=p8_p,dense=p1_p"` reparte la densidad por rol y escribe los subárboles con los recuentos reales. Sin la opción, el resultado es idéntico al de antes (ni `subtrees` ni `density_by_role`). |
+| Conversor | `--density-map "experts=p8_p,dense=p1_p"` reparte la densidad por rol y escribe los subárboles con los recuentos reales. Sin la opción, el payload es idéntico al de antes (ni `subtrees` ni `density_by_role`); la cabecera solo cambia el campo `created_at`. |
 | `validate_header` | En Rust y en Python: rechaza subárboles duplicados, selectores desconocidos, densidades incoherentes con los `subs` reales, recuentos que no cuadran y manifiestos que contradicen al subárbol. |
 | `cabrita loadbench` | Mide, sobre archivos reales, la latencia de apertura, la carga completa (modelo + tokenizer) y el coste del índice por densidad. `--json` para el benchmark. |
 
@@ -200,7 +200,8 @@ Lectura honesta:
   permite declarar y F5.3 usará para precargar.
 - La precisión no cambia: mismo payload byte a byte con y sin `--density-map`
   (`payload.sha256` idéntico, comprobado en tests y en la conversión del tiny).
-  Sigue sin top-2, sin Q2/IQ2, salida Q4 y KV sin cuantizar.
+  La cabecera completa sí cambia en `created_at` (67 bytes), como en cualquier
+  conversión. Sigue sin top-2, sin Q2/IQ2, sin salida Q4 y con KV sin cuantizar.
 
 ## Reproducir
 

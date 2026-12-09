@@ -121,6 +121,8 @@ pub struct BudgetReport {
     /// `Cached` de `/proc/meminfo` en el momento del informe.
     pub cached_bytes: u64,
     pub available_bytes: u64,
+    /// Manifiesto de arquitectura (F5.1), si el contenedor lo trae.
+    pub architecture: Option<serde_json::Value>,
 }
 
 /// Lee `Cached:` de `/proc/meminfo` (RAM real ocupada por page cache).
@@ -216,7 +218,13 @@ pub fn enforce(
     ctx: usize,
     expert_cache_mb: usize,
     ram_budget_mb: usize,
+    manifest: Option<&crate::format::Architecture>,
 ) -> Result<BudgetPlan> {
+    // F5.1: si el contenedor declara bytes activos por token por encima del
+    // techo, la configuración no puede cumplir el presupuesto y se rechaza.
+    if let (Some(m), true) = (manifest, ram_budget_mb > 0) {
+        crate::arch::budget_error(m, ram_budget_mb as u64 * MB)?;
+    }
     let plan = plan(cfg, file_bytes, ctx, expert_cache_mb, ram_budget_mb);
     if !plan.fits {
         return Err(Error::new(format!(
@@ -366,6 +374,7 @@ pub fn report(
         plan,
         cached_bytes: meminfo_cached_bytes(),
         available_bytes: meminfo_available_bytes(),
+        architecture: model.manifest().map(crate::arch::report),
     }
 }
 

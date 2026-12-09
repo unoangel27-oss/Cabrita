@@ -40,6 +40,79 @@ pub struct Header {
     /// antiguo no las trae y el runtime cae al `worlds/<arch>.json` externo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worlds: Vec<EmbeddedWorlds>,
+    /// Manifiesto de arquitectura (F5.1). Opcional: los `.ukj` anteriores no
+    /// lo traen y cargan con presupuesto "desconocido".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<Architecture>,
+}
+
+/// Manifiesto de arquitectura embebido en la cabecera (F5.1).
+///
+/// Describe la arquitectura capa a capa y declara el máximo de bytes activos
+/// por token que el contenedor dice necesitar. El runtime recalcula ese número
+/// desde los campos estructurales y rechaza la carga si no cuadra.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Architecture {
+    #[serde(default = "arch_version")]
+    pub version: u32,
+    /// `moe` o `dense`.
+    #[serde(default)]
+    pub kind: String,
+    pub hidden: usize,
+    pub layers: usize,
+    #[serde(default)]
+    pub heads: usize,
+    #[serde(default)]
+    pub kv_heads: usize,
+    #[serde(default)]
+    pub head_dim: usize,
+    #[serde(default)]
+    pub vocab: usize,
+    #[serde(default)]
+    pub context: usize,
+    /// Presupuesto declarado: máximo de bytes activos por token.
+    pub active_bytes_per_token: u64,
+    /// Cuantización por rol fuera de las capas: `output`, `embedding`.
+    #[serde(default)]
+    pub quant_by_role: BTreeMap<String, String>,
+    #[serde(default)]
+    pub layer: Vec<ArchLayer>,
+}
+
+fn arch_version() -> u32 {
+    1
+}
+
+/// Una capa del manifiesto: ancho, routing, atención y cuantización por rol.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ArchLayer {
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub width: usize,
+    /// `full` o `sliding`.
+    #[serde(default)]
+    pub attention: String,
+    #[serde(default)]
+    pub window: Option<usize>,
+    #[serde(default)]
+    pub experts: usize,
+    #[serde(default)]
+    pub top_k: usize,
+    #[serde(default)]
+    pub shared_experts: usize,
+    /// Ancho del FFN denso/compartido.
+    #[serde(default)]
+    pub intermediate: usize,
+    /// Ancho del FFN de cada experto (si difiere del compartido).
+    #[serde(default)]
+    pub expert_intermediate: usize,
+    #[serde(default)]
+    pub post_attention_norm: bool,
+    /// Cuantización por rol: `attn_q`, `attn_k`, `attn_v`, `attn_o`,
+    /// `expert_gate`, `expert_up`, `expert_down`, `shared_*`, `router`.
+    #[serde(default)]
+    pub quant: BTreeMap<String, String>,
 }
 
 /// Taxonomía de mundos guardada dentro de la cabecera.

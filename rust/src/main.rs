@@ -753,10 +753,15 @@ fn cmd_verify(args: VerifyArgs) -> ExitCode {
         None
     };
     let report = verify_report(&ukj, !args.quick, subs_status.as_ref());
+    let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if args.json {
         print_json(&report);
     } else {
-        println!("OK · {}", ukj.path().display());
+        println!(
+            "{} · {}",
+            if ok { "OK" } else { "FALLO" },
+            ukj.path().display()
+        );
         println!(
             "model_id: {} · {} tensores",
             ukj.header.model.id,
@@ -776,7 +781,6 @@ fn cmd_verify(args: VerifyArgs) -> ExitCode {
             }
         }
     }
-    let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if ok {
         ExitCode::SUCCESS
     } else {
@@ -1220,6 +1224,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
             args.ctx,
             args.expert_cache_mb,
             args.ram_budget_mb,
+            session.model.manifest(),
         ) {
             Ok(plan) => {
                 if let Some(note) = budget::thrash_note(&plan) {
@@ -1568,6 +1573,34 @@ fn cmd_budget(args: BudgetArgs) -> ExitCode {
         "todo",
         budget::fmt_bytes(p.total)
     );
+    if let Some(arch) = &report.architecture {
+        let kind = arch.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+        let declared = arch
+            .get("declared_bytes_per_token")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let computed = arch
+            .get("computed_bytes_per_token")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let consistent = arch
+            .get("consistent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        println!(
+            "manifiesto: {} · declara {} · calcula {} · {}",
+            kind,
+            budget::fmt_bytes(declared),
+            budget::fmt_bytes(computed),
+            if consistent {
+                "coherente"
+            } else {
+                "INCOHERENTE"
+            }
+        );
+    } else {
+        println!("manifiesto: ausente (presupuesto desconocido)");
+    }
     if let Some(plan) = &report.plan {
         println!("presupuesto:");
         println!(
@@ -1651,6 +1684,7 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
             args.ctx,
             args.expert_cache_mb,
             args.ram_budget_mb,
+            session.model.manifest(),
         ) {
             Ok(plan) => {
                 if let Some(note) = budget::thrash_note(&plan) {
@@ -1739,6 +1773,30 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
                     decode_gb_s,
                     prefill_gb_s,
                 );
+                if let Some(arch) = &report.architecture {
+                    let declared = arch
+                        .get("declared_bytes_per_token")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let computed = arch
+                        .get("computed_bytes_per_token")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    println!(
+                        "[manifiesto] activos {} por token · declarados {} · {}",
+                        budget::fmt_bytes(computed),
+                        budget::fmt_bytes(declared),
+                        if arch
+                            .get("consistent")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            "coherente"
+                        } else {
+                            "INCOHERENTE"
+                        }
+                    );
+                }
                 if let Some(plan) = &report.plan {
                     println!(
                         "[presupuesto] techo {} · residente {} · page cache {} · disco {}",

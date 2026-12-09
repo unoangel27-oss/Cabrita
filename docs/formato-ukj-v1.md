@@ -110,6 +110,39 @@ Tensor fields:
 
 `routes`, `operators` and `densities` are extensible tables. In Phase 0 the routes are automatic and provisional: `global` for what is not `blk.N.*`, and `capa.N` per block. They are marked with `auto: true` so that manual labeling replaces them.
 
+### Architecture manifest (F5.1)
+
+New conversions embed an optional `architecture` object describing the model and declaring the active bytes per token it needs:
+
+```json
+"architecture": {
+  "version": 1,
+  "kind": "moe",
+  "hidden": 2880, "layers": 24, "heads": 64, "kv_heads": 8, "head_dim": 64,
+  "vocab": 201088, "context": 131072,
+  "active_bytes_per_token": 2296974780,
+  "quant_by_role": {"output": "Q8_0", "embedding": "Q5_0"},
+  "layer": [
+    {"index": 0, "width": 2880, "attention": "sliding", "window": 128,
+     "experts": 32, "top_k": 4, "shared_experts": 0,
+     "intermediate": 2880, "expert_intermediate": 2880,
+     "post_attention_norm": true,
+     "quant": {"attn_q": "Q5_0", "attn_k": "Q5_0", "attn_v": "Q5_1",
+               "attn_o": "Q4_K", "expert_gate": "MXFP4", "expert_up": "MXFP4",
+               "expert_down": "MXFP4", "router": "F32"}}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `moe` or `dense` |
+| `layer[]` | one entry per block: width, attention type (`full`/`sliding` + `window`), routing (`experts`, `top_k`, `shared_experts`), FFN widths and quant per role |
+| `quant_by_role` | quant for the roles outside the blocks (`output`, `embedding`) |
+| `active_bytes_per_token` | **declared ceiling**: what the converter says the architecture costs per token |
+
+The runtime recomputes `active_bytes_per_token` from the same fields (block bytes of each GGML type, top-k experts, shared experts, router, norms, output and one embedding row). If the declared value is off by more than 1 %, the model is **refused at load** with the breakdown; `inspect` still opens it and shows `consistent: false`. `--ram-budget` below the computed value is also refused. A `.ukj` without the object keeps loading with an *unknown* budget.
+
 ### Sharding v2
 
 A model can be distributed as N valid `.ukj` parts. Each part repeats the header but lists only its own tensors and adds:

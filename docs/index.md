@@ -63,6 +63,7 @@ subparameters, routes/worlds, operators and `p_p` quantization.
     - [x] Phase 3 so far: AVX2+FMA fused quantized GEMV for Q4_K/Q5_0/Q5_1/Q8_0/MXFP4, now with **integer (q8) activation dots** (decode **1.15 → 5.95–6.03 tok/s** at 5.2 GB RSS (4.2 tok/s at 1.16 GB)); **batched prefill** (GEMM, experts grouped, MXFP4 decoded once per row) cutting a 65-token prompt from **15.4–16.3 s to 5.4–6.4 s** with identical top-5 and logits; the o200k pre-tokenizer fix that makes Cabrita produce the **same token ids as llama.cpp**; and **perplexity parity: 8.6343 vs 8.6378 (−0.04 %)** once both engines score the same window (`--skip-first ctx/2`, llama-perplexity skips the first half of every chunk). Parity harness in `benchmarks/parity/compare_parity.py`; details and open items in [fase3-paridad-y-gemv.md](fase3-paridad-y-gemv.md).
     - [x] World taxonomy bound to the model architecture (`worlds/<arch>.json`); gpt-oss never inherits `worlds/olmoe.json`.
     - [x] F4.1 byte budget: `cabrita budget` itemises the **2.30 GB/token** (experts 1.27, output 0.62, attention 0.40, shared 9 MB), `--ram-budget` refuses a config whose non-evictable resident set exceeds the ceiling (exit 3), and `bench` reports peak RSS **plus** system `Cached` and effective GB/s. Cold ceiling with `--drop-page-cache`: **3.94 tok/s** (4 GB cache, 5.59 GB peak) and **3.46 tok/s** (streaming, 1.34 GB peak); the page cache, not the disk, is why the file's ~11 GB still occupy RAM. Details in [fase4-presupuesto-ram.md](fase4-presupuesto-ram.md).
+    - [x] F5.1 architecture manifest: the header can carry an optional `architecture` object (per layer: width, attention type, routing, quant per role) with the active bytes/token it declares. The runtime recomputes it and refuses a model whose manifest is off by >1 % or whose 2.30 GB/token exceeds `--ram-budget`; old `.ukj` files load with an unknown budget. Converter (Python) and runtime (Rust) agree exactly: 2,296,974,780 B/token. Details in [fase5-manifiesto-arquitectura.md](fase5-manifiesto-arquitectura.md).
 
 ## Next steps
 
@@ -73,7 +74,8 @@ subparameters, routes/worlds, operators and `p_p` quantization.
    Cabrita at **~6 tok/s** with **5.2 GB** RSS on the same GGUF (4.2 tok/s with 1.16 GB). Done:
    quantized SIMD kernels (float and integer dots), bounded expert cache, batched
    prefill (F3.3), the parity harness and the multi-world converter (F3.4). Next:
-   Phase 4 — byte budget done (F4.1, `--ram-budget` and cold measurement);
-   next, lossless optimization and extreme mmap — then Phase 5, where UKJ
-   carries architectures designed for the budget, plus other hardware and the
-   product layer. Quality is a hard limit: no cut that changes the model ships for speed.
+   Phase 4 — byte budget done (F4.1, `--ram-budget` and cold measurement) and
+   Phase 5 started: the header carries the architecture manifest (F5.1), so a
+   container can declare and validate its own active-byte budget. Next, lossless
+   optimization and extreme mmap, then F5.2–F5.6 architectures, other hardware
+   and the product layer. Quality is a hard limit: no cut that changes the model ships for speed.

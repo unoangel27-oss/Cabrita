@@ -34,7 +34,7 @@ from .format import (
     validate_header,
     build_embedded_worlds,
 )
-from .gguf import GGUFReader
+from .gguf import GGML_TYPES, GGUFReader
 
 CHUNK = 16 * 1024 * 1024
 
@@ -254,6 +254,184 @@ def collect_worlds(
     return out
 
 
+def _arch_meta_int(metadata: Dict[str, Any], arch: str, key: str) -> Optional[int]:
+    value = metadata.get(f"{arch}.{key}", metadata.get(key))
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, list) and value and all(isinstance(v, int) for v in value):
+        # Por capa: nos quedamos con el primer valor; el manifiesto detalla
+        # cada capa por separado solo en lo que el GGUF expone de forma global.
+        return int(value[0])
+    return None
+
+
+def _quant_bytes(quant: str, elements: int) -> int:
+    """Bytes de `elements` valores con la cuantización GGML indicada."""
+    qt = GGML_TYPES_BY_NAME.get(quant)
+    if qt is None:
+        raise UkjError(f"cuantización desconocida en el manifiesto: {quant}")
+    blocks = (elements + qt.block_elems - 1) // qt.block_elems
+    return blocks * qt.block_bytes
+
+
+GGML_TYPES_BY_NAME = {t.name: t for t in GGML_TYPES.values()}
+
+
+def build_architecture_manifest(
+    reader: GGUFReader, tensors: List[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """Manifiesto de arquitectura (F5.1) a partir de los metadatos del GGUF.
+
+    Devuelve `None` cuando el GGUF no declara lo mínimo (block_count,
+    embedding_length, head_count): un contenedor sin manifiesto sigue siendo
+    válido y carga con presupuesto "desconocido".
+    """
+    md = reader.metadata
+    arch = md.get("general.architecture")
+    if not isinstance(arch, str) or not arch:
+        return None
+    layers = _arch_meta_int(md, arch, "block_count")
+    hidden = _arch_meta_int(md, arch, "embedding_length")
+    heads = _arch_meta_int(md, arch, "attention.head_count")
+    if not layers or not hidden or not heads:
+        return None
+    kv_heads = _arch_meta_int(md, arch, "attention.head_count_kv") or heads
+    head_dim = _arch_meta_int(md, arch, "attention.key_length") or hidden // heads
+    expert_count = _arch_meta_int(md, arch, "expert_count") or 0
+    top_k = _arch_meta_int(md, arch, "expert_used_count") or 0
+    inter = _arch_meta_int(md, arch, "feed_forward_length") or hidden
+    expert_inter = _arch_meta_int(md, arch, "expert_feed_forward_length") or inter
+    context = _arch_meta_int(md, arch, "context_length") or 0
+    sliding = _arch_meta_int(md, arch, "attention.sliding_window") or 0
+
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for t in tensors:
+        by_name.setdefault(t["name"], t)
+
+    def tq(name: str) -> Optional[str]:
+        t = by_name.get(name)
+        return t.get("type") if t else None
+
+    def tf(i: int, suffix: str) -> Optional[str]:
+        return tq(f"blk.{i}.{suffix}")
+
+    output_q = tq("output.weight") or "F32"
+    embed_q = tq("token_embd.weight") or "F32"
+    out_t = by_name.get("output.weight")
+    token_t = by_name.get("token_embd.weight")
+    vocab = 0
+    if out_t and len(out_t.get("dims") or []) >= 2:
+        vocab = int(out_t["dims"][1])
+    elif token_t and len(token_t.get("dims") or []) >= 2:
+        vocab = int(token_t["dims"][1])
+    if vocab <= 0:
+        tokens = md.get("tokenizer.ggml.tokens")
+        vocab = len(tokens) if isinstance(tokens, list) else 0
+    if vocab <= 0:
+        return None
+
+    total = 0
+    layer_entries: List[Dict[str, Any]] = []
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+    for i in range(layers):
+        quant: Dict[str, str] = {}
+        for role, suffix in (
+            ("attn_q", "attn_q.weight"),
+            ("attn_k", "attn_k.weight"),
+            ("attn_v", "attn_v.weight"),
+            ("attn_o", "attn_output.weight"),
+            ("expert_gate", "ffn_gate_exps.weight"),
+            ("expert_up", "ffn_up_exps.weight"),
+            ("expert_down", "ffn_down_exps.weight"),
+            ("router", "ffn_gate_inp.weight"),
+        ):
+            value = tf(i, suffix)
+            if value:
+                quant[role] = value
+        shared = 0
+        for role, suffix in (
+            ("shared_gate", "ffn_gate_shexp.weight"),
+            ("shared_up", "ffn_up_shexp.weight"),
+            ("shared_down", "ffn_down_shexp.weight"),
+        ):
+            value = tf(i, suffix)
+            if value:
+                quant[role] = value
+                shared = 1
+        if shared == 0:
+            for role, suffix in (
+                ("shared_gate", "ffn_gate.weight"),
+                ("shared_up", "ffn_up.weight"),
+                ("shared_down", "ffn_down.weight"),
+            ):
+                value = tf(i, suffix)
+                if value:
+                    quant[role] = value
+                    shared = 1
+        post_norm = tf(i, "post_attention_norm.weight") is not None
+        attention = "full"
+        window = None
+        if sliding > 0:
+            # gpt-oss alterna ventana deslizante en las capas pares.
+            if arch == "gpt-oss" and i % 2 == 0:
+                attention = "sliding"
+                window = sliding
+        def qv(role: str) -> str:
+            return quant.get(role) or "F32"
+        top = top_k if (expert_count and top_k) else 1
+        layer_total = 0
+        layer_total += _quant_bytes(qv("attn_q"), hidden * q_dim)
+        layer_total += _quant_bytes(qv("attn_k"), hidden * kv_dim)
+        layer_total += _quant_bytes(qv("attn_v"), hidden * kv_dim)
+        layer_total += _quant_bytes(qv("attn_o"), q_dim * hidden)
+        if expert_count and top_k:
+            layer_total += _quant_bytes(qv("expert_gate"), hidden * expert_inter * top)
+            layer_total += _quant_bytes(qv("expert_up"), hidden * expert_inter * top)
+            layer_total += _quant_bytes(qv("expert_down"), expert_inter * hidden * top)
+        if shared:
+            layer_total += _quant_bytes(qv("shared_gate"), hidden * inter * shared)
+            layer_total += _quant_bytes(qv("shared_up"), hidden * inter * shared)
+            layer_total += _quant_bytes(qv("shared_down"), inter * hidden * shared)
+        layer_total += _quant_bytes(qv("router"), hidden * max(expert_count, 1))
+        layer_total += hidden * 4 * (3 if post_norm else 2)
+        total += layer_total
+        layer_entries.append(
+            {
+                "index": i,
+                "width": hidden,
+                "attention": attention,
+                "window": window,
+                "experts": expert_count,
+                "top_k": top_k,
+                "shared_experts": shared,
+                "intermediate": inter,
+                "expert_intermediate": expert_inter,
+                "post_attention_norm": post_norm,
+                "quant": quant,
+            }
+        )
+    total += _quant_bytes(output_q, vocab * hidden)
+    total += _quant_bytes(embed_q, hidden)
+
+    return {
+        "version": 1,
+        "kind": "moe" if expert_count else "dense",
+        "hidden": hidden,
+        "layers": layers,
+        "heads": heads,
+        "kv_heads": kv_heads,
+        "head_dim": head_dim,
+        "vocab": vocab,
+        "context": context,
+        "active_bytes_per_token": total,
+        "quant_by_role": {"output": output_q, "embedding": embed_q},
+        "layer": layer_entries,
+    }
+
+
 def build_header(
     reader: GGUFReader,
     density: str,
@@ -364,6 +542,9 @@ def build_header(
     }
     if embedded_worlds:
         header["worlds"] = embedded_worlds
+    manifest = build_architecture_manifest(reader, tensors)
+    if manifest:
+        header["architecture"] = manifest
     return header
 
 

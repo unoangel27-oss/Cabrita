@@ -150,8 +150,26 @@ pub fn inspect_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> V
     let (worlds, worlds_ok) = check_worlds(h);
     report["worlds"] = Value::Array(worlds);
     report["checks"]["worlds"] = Value::Bool(worlds_ok);
+    report["tensors"] = serde_json::to_value(&h.tensors).unwrap_or(Value::Null);
+    let arch = match &h.architecture {
+        Some(m) => crate::arch::report(m),
+        None => serde_json::json!({
+            "present": false,
+            "budget": "desconocido",
+            "consistent": true,
+        }),
+    };
+    let arch_ok = arch
+        .get("consistent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    report["architecture"] = arch;
+    report["checks"]["architecture"] = Value::Bool(arch_ok);
     if !worlds_ok {
         report["message"] = Value::String("las taxonomías embebidas no son válidas".into());
+    } else if !arch_ok {
+        report["message"] =
+            Value::String("el manifiesto de arquitectura no cuadra con el modelo".into());
     }
     if let Some(s) = subs {
         report["subs"] = serde_json::to_value(s).unwrap_or(Value::Null);
@@ -198,7 +216,12 @@ pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Va
 
     let ok_subs = subs.map(|s| s.ok).unwrap_or(true);
     let (_, ok_worlds) = check_worlds(h);
-    let ok = ok_subs && ok_worlds;
+    let ok_arch = h
+        .architecture
+        .as_ref()
+        .map(|m| crate::arch::validate(m).is_ok())
+        .unwrap_or(true);
+    let ok = ok_subs && ok_worlds && ok_arch;
     json!({
         "ok": ok,
         "file": ukj.path().display().to_string(),
@@ -215,11 +238,14 @@ pub fn verify_report(ukj: &UkjFile, deep: bool, subs: Option<&SubsStatus>) -> Va
             "payload_sha256": deep,
             "subs": ok_subs,
             "worlds": ok_worlds,
+            "architecture": ok_arch,
         },
         "message": if ok {
             "UKJ válido"
         } else if !ok_worlds {
             "las taxonomías embebidas no son válidas"
+        } else if !ok_arch {
+            "el manifiesto de arquitectura no cuadra con el modelo"
         } else {
             "el .subs no es válido"
         },
@@ -270,6 +296,44 @@ pub fn format_summary(report: &Value, show_tensors: bool) -> String {
             out.push_str(&format!("mundos embebidos: {n} · {}\n", ids.join(", ")));
         }
     }
+    match report.get("architecture") {
+        Some(a) if a.get("present").and_then(|v| v.as_bool()).unwrap_or(false) => {
+            let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+            let hidden = a.get("hidden").and_then(|v| v.as_u64()).unwrap_or(0);
+            let layers = a.get("layers").and_then(|v| v.as_u64()).unwrap_or(0);
+            let heads = a.get("heads").and_then(|v| v.as_u64()).unwrap_or(0);
+            let kv = a.get("kv_heads").and_then(|v| v.as_u64()).unwrap_or(0);
+            let dim = a.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(0);
+            let declared = a
+                .get("declared_bytes_per_token")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let computed = a
+                .get("computed_bytes_per_token")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let consistent = a
+                .get("consistent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            out.push_str(&format!(
+                "arquitectura: {kind} · {hidden} dim · {layers} capas · GQA {heads}/{kv}x{dim} · activos {} por token · declarado {}\n",
+                fmt_bytes(computed),
+                fmt_bytes(declared),
+            ));
+            if !consistent {
+                let why = a
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("el cálculo no coincide con lo declarado");
+                out.push_str(&format!("manifiesto: INVÁLIDO · {why}\n"));
+            }
+        }
+        Some(_) => {
+            out.push_str("arquitectura: sin manifiesto (presupuesto desconocido)\n");
+        }
+        None => {}
+    }
     let payload = report
         .get("payload_bytes")
         .and_then(|v| v.as_u64())
@@ -315,17 +379,34 @@ pub fn format_summary(report: &Value, show_tensors: bool) -> String {
         .and_then(|c| c.get("payload_sha256"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let arch_check = report
+        .get("checks")
+        .and_then(|c| c.get("architecture"))
+        .and_then(|v| v.as_bool());
+    let arch_label = match arch_check {
+        Some(true) => {
+            if report
+                .get("architecture")
+                .and_then(|a| a.get("present"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "OK"
+            } else {
+                "ausente"
+            }
+        }
+        Some(false) => "INVÁLIDA",
+        None => "?",
+    };
     out.push_str(&format!(
-        "checks: cabecera OK · trailer OK · payload {}\n",
-        if deep { "OK" } else { "omitido" }
+        "checks: cabecera OK · trailer OK · payload {} · arquitectura {}\n",
+        if deep { "OK" } else { "omitido" },
+        arch_label
     ));
 
     if show_tensors {
-        if let Some(list) = report
-            .get("header")
-            .and_then(|h| h.get("tensors"))
-            .and_then(|t| t.as_array())
-        {
+        if let Some(list) = report.get("tensors").and_then(|t| t.as_array()) {
             out.push_str(&format!(
                 "\n{:<44} {:<6} {:<22} {:>12} {:>5} {:<12} densidad\n",
                 "tensor", "tipo", "dims", "bytes", "subs", "ruta"

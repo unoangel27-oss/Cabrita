@@ -1253,3 +1253,177 @@ fn batched_prefill_matches_sequential() {
         );
     }
 }
+
+/// Copia `tiny-olmoe-continue.ukj` añadiendo un manifiesto de arquitectura
+/// (F5.1). `scale` multiplica el presupuesto declarado: 1.0 = coherente y
+/// cualquier otro valor = contenedor que miente sobre su propio coste.
+fn fixture_with_manifest(dir: &Path, name: &str, scale: f64) -> PathBuf {
+    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let header_start = 88;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[header_start..header_start + header_len]).unwrap();
+    let payload = bytes[header_start + header_len..bytes.len() - 32].to_vec();
+
+    let quant = serde_json::json!({
+        "attn_q": "Q5_0", "attn_k": "Q5_0", "attn_v": "Q5_1", "attn_o": "Q4_K",
+        "expert_gate": "MXFP4", "expert_up": "MXFP4", "expert_down": "MXFP4",
+        "router": "F32"
+    });
+    let layer = |i: usize| {
+        serde_json::json!({
+            "index": i,
+            "width": 2880,
+            "attention": if i % 2 == 0 { "sliding" } else { "full" },
+            "window": 128,
+            "experts": 32,
+            "top_k": 4,
+            "shared_experts": 0,
+            "intermediate": 2880,
+            "expert_intermediate": 2880,
+            "post_attention_norm": true,
+            "quant": quant,
+        })
+    };
+    let mut manifest = serde_json::json!({
+        "version": 1,
+        "kind": "moe",
+        "hidden": 2880,
+        "layers": 2,
+        "heads": 64,
+        "kv_heads": 8,
+        "head_dim": 64,
+        "vocab": 201088,
+        "context": 131072,
+        "active_bytes_per_token": 0,
+        "quant_by_role": {"output": "Q8_0", "embedding": "Q5_0"},
+        "layer": [layer(0), layer(1)],
+    });
+    let parsed: cabrita::format::Architecture = serde_json::from_value(manifest.clone()).unwrap();
+    let total = cabrita::arch::breakdown(&parsed).unwrap().total;
+    manifest["active_bytes_per_token"] = serde_json::json!((total as f64 * scale) as u64);
+
+    header["architecture"] = manifest;
+    let path = dir.join(name);
+    write_ukj_file(&path, header, &payload);
+    path
+}
+
+#[test]
+fn cli_manifest_is_shown_and_enforced_on_load() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_manifest(dir.path(), "tiny-manifest.ukj", 1.0);
+
+    // `inspect` muestra arquitectura y presupuesto, y lo da por válido.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["inspect", path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["architecture"]["present"], true);
+    assert_eq!(value["architecture"]["consistent"], true);
+    assert_eq!(value["checks"]["architecture"], true);
+    assert_eq!(
+        value["architecture"]["computed_bytes_per_token"],
+        value["architecture"]["declared_bytes_per_token"]
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["inspect", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("arquitectura: moe"), "{text}");
+    assert!(text.contains("activos"), "{text}");
+
+    // Un techo menor que los bytes activos declarados se rechaza al cargar.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "bench",
+            path.to_str().unwrap(),
+            "--tokens",
+            "1",
+            "--ctx",
+            "128",
+            "--expert-cache-mb",
+            "0",
+            "--ram-budget",
+            "512",
+            "--prompt",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("manifiesto") && err.contains("techo"), "{err}");
+
+    // Con un techo que sí cumple, el modelo carga y responde.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "bench",
+            path.to_str().unwrap(),
+            "--tokens",
+            "1",
+            "--ctx",
+            "128",
+            "--expert-cache-mb",
+            "0",
+            "--ram-budget",
+            "2048",
+            "--prompt",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cli_inconsistent_manifest_is_refused_but_inspect_reports_it() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_manifest(dir.path(), "tiny-bad-manifest.ukj", 0.5);
+
+    // Cargar para inferir falla con el desglose.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "bench",
+            path.to_str().unwrap(),
+            "--tokens",
+            "1",
+            "--ctx",
+            "128",
+            "--expert-cache-mb",
+            "0",
+            "--prompt",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("manifiesto incoherente"), "{err}");
+    assert!(err.contains("desglose"), "{err}");
+
+    // `inspect` sí lo abre y señala la incoherencia.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["inspect", path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["architecture"]["consistent"], false);
+    assert_eq!(value["checks"]["architecture"], false);
+
+    // `verify` lo marca como inválido.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["verify", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

@@ -109,6 +109,23 @@ effective GB/s. Cold measurement: 4.38 → 3.94 tok/s (cache 4 GB) and
 1.34 GB peak RSS with 3.46 tok/s streaming; details and the byte table in
 [fase4-presupuesto-ram.md](docs/fase4-presupuesto-ram.md).
 
+### Architecture manifest (F5.1)
+
+New conversions embed an optional `architecture` object in the header: per-layer
+width, attention type, routing and quant per role, plus the active bytes per
+token the container claims to need. The runtime recomputes that number and
+refuses a model whose manifest does not match, or whose active bytes exceed
+`--ram-budget`. Old `.ukj` files load unchanged with an unknown budget.
+
+```bash
+./target/release/cabrita inspect out/gpt-oss-20b-p8_p-manifest.ukj --json | jq .architecture
+# a manifest that declares 2.30 GB/token cannot run under a 2 GB ceiling
+./target/release/cabrita bench out/gpt-oss-20b-p8_p-manifest.ukj --tokens 1 --ctx 512 --expert-cache-mb 0 --ram-budget 2048 --prompt hi
+```
+
+Details and the exact byte breakdown in
+[fase5-manifiesto-arquitectura.md](docs/fase5-manifiesto-arquitectura.md).
+
 ### Router
 
 ```bash

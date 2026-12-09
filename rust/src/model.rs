@@ -592,6 +592,12 @@ impl OlmoeModel {
         verify_trailer: bool,
     ) -> Result<Self> {
         let primary = UkjFile::open(path, verify_payload, verify_trailer)?;
+        // F5.1: un manifiesto de arquitectura incoherente no debe llegar a
+        // ejecutar el modelo. `inspect`/`verify` sí pueden abrirlo y señalar
+        // el problema.
+        if let Some(manifest) = &primary.header.architecture {
+            crate::arch::validate(manifest)?;
+        }
         let total_parts = primary.header.partes.unwrap_or(1);
 
         if total_parts < 1 {
@@ -922,6 +928,11 @@ impl OlmoeModel {
 
     pub fn config(&self) -> &OlmoeConfig {
         &self.cfg
+    }
+
+    /// Manifiesto de arquitectura embebido (F5.1), si el contenedor lo trae.
+    pub fn manifest(&self) -> Option<&crate::format::Architecture> {
+        self.ukj.header.architecture.as_ref()
     }
 
     pub fn model_type(&self) -> ModelType {

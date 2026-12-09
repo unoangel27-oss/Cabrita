@@ -78,6 +78,27 @@ por token**. Tras cada ejecución `Cached` queda en ~10 GB, así que el “1,2 G
 RSS” del streaming ocupa ~11 GB reales de RAM; por eso el informe lo muestra
 siempre al lado del RSS.
 
+## Bisect de decode: F3.2 vs F3.3 vs F4.1
+
+F3.2 midió 5,95–6,03 tok/s y F3.3/F4.1 midieron 4,3–4,6; la caída parecía
+demasiado grande para ser ruido. El bisect se hizo con binarios de cada commit
+(worktrees en `/tmp/opencode/wt`), la misma máquina ociosa, el mismo `.ukj`
+`p8_p`, el mismo prompt (67 tokens), 48 generados, ctx 512, caché de expertos
+4096 MB y 8 hilos:
+
+| Commit | Fase | Prefill | Decode | Pico RSS |
+|---|---|---:|---:|---:|
+| `afa5bb1` | F3.2 | 16,59 s | 5,63 / 5,58 tok/s | 5,20 GB |
+| `dd200fe` | F3.3 | 4,47 s | 5,86 tok/s | 5,23 GB |
+| `3864f97` | F4.1 | 4,43–4,45 s | 5,90–5,91 tok/s | 5,23 GB |
+
+No hay regresión: el prefill por lotes de F3.3 no tocó el decode (que sigue siendo
+el mismo camino token a token) y las tres mediciones caen dentro del 6 % de
+F3.2. Los 4,3–4,6 tok/s de F3.3/F4.1 se tomaron con otra carga en la máquina
+(bench de llama.cpp/PPL en paralelo), no con una diferencia de código. Conclusión:
+no hay nada que arreglar antes de construir encima; el techo de decode lo fija el
+ancho de banda y los bytes por token, no un cambio de F3.3.
+
 ## Conclusión para la Fase 5
 
 A 2,30 GB/token, 8 tok/s exigen ~18,4 GB/s sostenidos y, sobre todo, un conjunto

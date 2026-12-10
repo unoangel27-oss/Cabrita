@@ -263,31 +263,143 @@ Each transition writes a JSON line to `<model>.ops.jsonl` (by default, next to t
 
 ## 4. `.subs` Container
 
-Same 88-byte preamble, magic `SUBS`, version 1. The JSON header declares:
+Same 88-byte preamble, magic `SUBS`. Two versions exist:
+
+| Version | Payload | Embedded UKJ header | Runs standalone |
+| --- | --- | --- | --- |
+| 1 | padded to 64 bytes | no | no (needs the `.ukj`) |
+| 2 | **dense**, no padding | yes | **yes** |
+
+Version 2 turns the `.subs` into an execution map: it carries the role, the
+routing affinity and the load order of every subparameter, so `cabrita chat`
+and `cabrita serve` can open the model from the `.subs` alone, without the
+`.ukj`. Version 1 is still readable (`verify`, `inspect`, repair), but it must
+be regenerated to be executed standalone:
+
+```sh
+cabrita subs extract out/olmoe-q2_k-p8_p.ukj --subs-dir ~/.cabrita/models --force
+# or, from the Python converter
+PYTHONPATH=converter python3 -m ukj_convert subs extract out/olmoe-q2_k-p8_p.ukj
+```
+
+Header (v2):
 
 ```json
 {
   "format": "SUBS",
-  "version": 1,
-  "model_id": "olmoe-q2_k-p3_p",
+  "version": 2,
+  "model_id": "olmoe-q2_k-p8_p",
   "source": {
-    "file": "olmoe-q2_k-p3_p.ukj",
-    "size": 2562763232,
+    "file": "olmoe-q2_k-p8_p.ukj",
+    "size": 2562329332,
     "header_sha256": "…",
     "payload_sha256": "…",
     "payload_len": 2560980992
   },
+  "execution": {
+    "version": 1,
+    "payload": "denso",
+    "order": "load_order",
+    "entries": 3672,
+    "roles": {"attention": 1200, "expert": 1856, "norm": 400, "router": 64, …},
+    "affinities": {"attention": 1200, "experts": 1856, "router": 64, …}
+  },
+  "ukj_header": { "format": "UKJ", "tensors": [ … ] },
   "entries": [
-    {"tensor": "token_embd.weight", "index": 0, "offset": 0, "nbytes": 11268096, "sha256": "…"}
+    {
+      "tensor": "blk.0.ffn_gate_exps.weight",
+      "index": 3,
+      "offset": 611234560,
+      "nbytes": 11010048,
+      "sha256": "…",
+      "role": "expert",
+      "affinity": "experts",
+      "density": "q2_k",
+      "load_order": 742,
+      "row_start": 4096,
+      "row_count": 512
+    }
   ]
 }
 ```
 
-- `entries[].offset` is relative to the `.subs` payload and a multiple of 64.
-- The payload contains real copies of the subparameters, with zero padding.
-- `source.header_sha256` and `source.payload_sha256` identify the exact `.ukj` it was extracted from. If they do not match, the `.subs` is **out of sync**.
-- Default path: `$CABRITA_HOME/models/<model_id>/subs.subs`, or `~/.cabrita/models/<model_id>/subs.subs` if there is no `CABRITA_HOME`.
-- The `.subs` is regenerated from the `.ukj`; it does not need the original GGUF.
+- `entries[].offset` is relative to the `.subs` payload. In v2 the entries are
+  **contiguous and start at 0**: `offset[i+1] = offset[i] + nbytes[i]` and the
+  last one closes exactly at `payload_len`. Version 1 keeps its 64-byte
+  alignment rule.
+- The v2 payload holds real copies of the subparameters with **no padding**
+  (dense), so a v2 file may be a few MB smaller than a v1 of the same model:
+  the padding disappears, but the embedded UKJ header is added.
+- `ukj_header` is the original header verbatim: tokenizer, architecture,
+  routes, tensor list and subparameter index. The offsets are retargeted to the
+  dense payload when the model is opened, so no `.ukj` is needed.
+- `execution` summarises the map. `version: 1` is the map schema version,
+  `payload: "denso"` the layout, `order: "load_order"` the only supported
+  order, `entries` the entry count, and `roles`/`affinities` the counts that
+  must match the entries.
+- `source.header_sha256` and `source.payload_sha256` identify the exact
+  `.ukj` it was extracted from. If they do not match, the `.subs` is **out of
+  sync**.
+- Default path: `$CABRITA_HOME/models/<model_id>/subs.subs`, or
+  `~/.cabrita/models/<model_id>/subs.subs` if there is no `CABRITA_HOME`.
+- The `.subs` is regenerated from the `.ukj`; it does not need the original
+  GGUF.
+
+### 4.1 Execution map
+
+Three new fields describe *what* each copy is for and *when* to load it:
+
+| Field | Meaning |
+| --- | --- |
+| `role` (rol) | Architectural role of the copy: `embedding`, `attention`, `router`, `shared`, `expert`, `norm`, `output` or `other`. |
+| `affinity` (afinidad) | Routing destination that consumes it: `embedding`, `attention`, `router`, `shared`, `experts`, `norm`, `output` or `dense`. |
+| `load_order` (orden de carga) | Position in the execution order: `0..n-1`, a permutation of all entries. |
+
+`load_order` walks the model in the order it runs: embeddings, then layer by
+layer (norms, attention, router, shared experts, experts ordered by
+subparameter index), and finally the output norm and the output projection.
+The entry list itself stays in payload order, so offsets keep growing; the
+order is an explicit permutation so a tool can prefetch, pin or stream the
+copies in execution order without re-sorting the file.
+
+Affinity depends only on the role: `expert → experts`, `router → router`,
+`shared → shared`, `attention → attention`, `embedding → embedding`,
+`output → output`, `norm → norm` and `other → dense`. Both Rust and Python
+validate the pair, so an unknown role, an affinity that does not match, a
+duplicated `load_order` or a map whose counts do not match the entries makes
+the file invalid.
+
+### 4.2 Prefetch from the map
+
+The map lets the runtime advise the kernel to read ahead the expert copies in
+load order (`MADV_WILLNEED`, whole expert set, budget in bytes). It is
+**opt-in**, because the measurement below shows it does not pay on NVMe:
+
+| Variable | Effect |
+| --- | --- |
+| `CABRITA_SUBS_PREFETCH=1` | enables the prefetch (off by default) |
+| `CABRITA_PREFETCH_MB` | budget in MB of expert bytes to advise (default 2048) |
+
+Measured with `out/olmoe-q2_k-p8_p.ukj` (2,562 MB payload, 1560 subparameters,
+p8_p/q2_k) on a Ryzen 7 5825U, 13.5 GB RAM, NVMe, release build, page cache
+dropped before each repetition, `cabrita bench --prompt hi --tokens 1 --ctx 64
+--drop-page-cache`:
+
+| Run | Prefill median (ms) | Range (ms) | Load median (ms) |
+| --- | --- | --- | --- |
+| `.ukj` | 6376.1 | 5639–7250 | 62.0 |
+| `.subs` v2 | 6316.3 | 5547–6548 | 80.5 |
+| `.subs` v2 + prefetch | 6556.1 | 6492–6837 | 90.2 |
+
+Prefill from the `.subs` is 0.9 % faster than from the `.ukj`, which is inside
+the run-to-run spread (±3 %): the honest reading is that the layout alone does
+not move the needle at this scale. Prefetching the whole expert set costs
++3.8 % prefill, so it stays off. Loading is 18 ms slower because the v2 header
+embeds the full UKJ header (1.7 MB of JSON against 285 kB). What the map does
+buy is deterministic and was not possible before: the model runs from the
+`.subs` alone, with no `.ukj` and no scan of the tensor list.
+
+The raw runs are in `benchmarks/results/subs_v2.json`.
 
 ## 5. Integrity and rejection
 
@@ -615,7 +727,7 @@ Vulkan does not accelerate this OLMoE on Renoir: the bottleneck is the bandwidth
 
 ## 8. Interoperability and tests
 
-- `converter/tests/` (Python, `unittest`): 29 tests of densities, `p1_p`, `p3_p`, `p5_p`, roundtrip, header, `partes`/`parte`, `.subs`, rejection of invalid files, `--continue-irregular`, density re-splitting and splitting into parts.
+- `converter/tests/` (Python, `unittest`): 51 tests of densities, `p1_p`, `p3_p`, `p5_p`, roundtrip, header, `partes`/`parte`, `.subs` v1/v2, rejection of invalid files, `--continue-irregular`, density re-splitting and splitting into parts.
 - `rust/tests/ukj.rs`: 22 tests of parser, `inspect`, extraction, verification, repair, desync, truncation, world backup/restore/retrain, checkpoints, evaluation, OpenAI server/GUI, multi-model serving with concurrent requests, automatic routing of `chat` (world chosen, missing world and incomplete mode) and split-model loading equal to the single file.
 - `rust/src/*` (36 tests): dequantization, matvec, tokenizer, RMSNorm, RoPE, sampler, router, route planes, tics/transitions, operator log, checkpoints, evaluation, embedded GUI, persistence and `continue parameter`.
 - Independent reference: `ref_olmoe.py` (numpy, without llama.cpp) compares the Rust engine logits tensor to tensor.

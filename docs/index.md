@@ -23,6 +23,7 @@ subparameters, routes/worlds, operators and `p_p` quantization.
 
 - [UKJ + Cabrita Specification](spec/index.md): identity, files, hierarchy and routes, operators, `p_p` quantization, runtime, decisions and pending.
 - [UKJ v1 Format (implementation)](formato-ukj-v1.md): container bytes, checksums, `.subs`, CLI and real results.
+- [F5.3: `.subs` v2 as an execution map](fase5-subs-v2-mapa-ejecucion.md): role, routing affinity and load order, standalone execution, measured results.
 
 ## Status
 

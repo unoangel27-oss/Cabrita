@@ -138,3 +138,9 @@ solo, sin `.ukj` y sin recorrer la lista de tensores. Los datos crudos están en
   que hay que regenerarlo (`subs_v1_sigue_siendo_legible`).
 - Python: `converter/tests/test_subs_v2.py` (mapa de ejecución, offsets densos,
   permutación de `load_order`, rechazo de mapas corruptos, v1 legible).
+- Paridad: `rust/tests/fixtures/tiny-execution-map.json` fija el `load_order`
+  canónico del fixture tiny; los tests de Rust y de Python lo comparan contra su
+  propia salida, así que un cambio de algoritmo en un solo lado rompe el suyo.
+- Validación del mapa: `cabrita subs verify` rechaza el par rol↔afinidad que no
+  casa y el rol que no corresponde al tensor, con el mismo mensaje en Rust y en
+  Python.

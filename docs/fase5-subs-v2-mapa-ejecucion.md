@@ -60,10 +60,14 @@ El detalle de bytes y el ejemplo de cabecera están en
 - **Ejecución en solitario**: `OlmoeModel::open` detecta el magic `SUBS` y
   construye el `UkjFile` desde `ukj_header` con los offsets ya retargeteados. Si
   el `.ukj` de origen estaba partido, el `.subs` se abre como un solo archivo.
-- **Sin recorrido completo**: `chat`/`serve` validan cabecera, trailer y la
-  estructura de cada entrada, pero no re-hashean el payload entero en cada
-  arranque. La comprobación completa sigue en `cabrita subs verify` y en
-  `cabrita verify --subs`.
+- **Lo que sí evita y lo que no**: el mapa no recalcula offsets ni orden de
+  carga, pero **no evita la verificación ni el recorrido de entradas**: por
+  defecto `chat`/`serve` hashean el fichero entero antes de cargar (misma
+  verificación que con `.ukj`, y `--no-verify-payload` la salta), y
+  `open_primary` recorre las entradas del índice en cada apertura. Ojo con el
+  bench: su "load" apertura sin verificar, así que **no representa el arranque
+  real** de `chat`/`serve`. La comprobación completa sigue en
+  `cabrita subs verify` y en `cabrita verify --subs`.
 - **Mapa listo para precargar**: el runtime puede pedir `MADV_WILLNEED` sobre los
   expertos en orden de carga. Está disponible pero **apagado por defecto**,
   porque la medida dice que no compensa (ver abajo).
@@ -116,7 +120,10 @@ Lectura honesta: el prefill desde el `.subs` es un 0,9 % más rápido, dentro de
 la dispersión entre repeticiones (±3 %); el layout solo no mueve la aguja a esta
 escala. El prefetch de todo el conjunto de expertos cuesta un 3,8 % más, así que
 queda apagado (`CABRITA_SUBS_PREFETCH=1` lo enciende). La carga es 18 ms más
-lenta porque la cabecera embebida son 1,7 MB de JSON frente a 285 kB.
+lenta; la causa más probable es la cabecera embebida: 1.678.964 B de JSON en
+el `.subs` frente a 1.259.718 B en el `.ukj` (+419 kB, medido leyendo los
+preámbulos de `out/olmoe-q2_k-p8_p.ukj` y de su `.subs`), aunque esa
+atribución no está medida por separado.
 
 Lo que sí es determinista y antes no existía: el modelo corre con el `.subs`
 solo, sin `.ukj` y sin recorrer la lista de tensores. Los datos crudos están en

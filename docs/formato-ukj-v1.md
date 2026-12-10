@@ -300,9 +300,9 @@ Header (v2):
     "version": 1,
     "payload": "denso",
     "order": "load_order",
-    "entries": 3672,
-    "roles": {"attention": 1200, "expert": 1856, "norm": 400, "router": 64, …},
-    "affinities": {"attention": 1200, "experts": 1856, "router": 64, …}
+    "entries": 1560,
+    "roles": {"attention": 512, "embedding": 8, "expert": 384, "norm": 520, "output": 8, "router": 128},
+    "affinities": {"attention": 512, "embedding": 8, "experts": 384, "norm": 520, "output": 8, "router": 128}
   },
   "ukj_header": { "format": "UKJ", "tensors": [ … ] },
   "entries": [
@@ -314,7 +314,7 @@ Header (v2):
       "sha256": "…",
       "role": "expert",
       "affinity": "experts",
-      "density": "q2_k",
+      "density": "p8_p",
       "load_order": 742,
       "row_start": 4096,
       "row_count": 512
@@ -394,10 +394,13 @@ dropped before each repetition, `cabrita bench --prompt hi --tokens 1 --ctx 64
 Prefill from the `.subs` is 0.9 % faster than from the `.ukj`, which is inside
 the run-to-run spread (±3 %): the honest reading is that the layout alone does
 not move the needle at this scale. Prefetching the whole expert set costs
-+3.8 % prefill, so it stays off. Loading is 18 ms slower because the v2 header
-embeds the full UKJ header (1.7 MB of JSON against 285 kB). What the map does
++3.8 % prefill, so it stays off. Loading is 18 ms slower, most likely because the v2 header embeds the full
+UKJ header: 1,678,964 B of JSON in the `.subs` against 1,259,718 B in the
+`.ukj` (+419 kB, read from the preambles of `out/olmoe-q2_k-p8_p.ukj` and its
+`.subs`); that attribution is not measured separately. What the map does
 buy is deterministic and was not possible before: the model runs from the
-`.subs` alone, with no `.ukj` and no scan of the tensor list.
+`.subs` alone, with no `.ukj` present (it still hashes the whole file and
+walks the entry list on open, exactly like the `.ukj` path).
 
 The raw runs are in `benchmarks/results/subs_v2.json`.
 

@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -15,10 +16,10 @@ use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::format::Header;
+use crate::format::{validate_header, Header, SUBS_MAGIC};
 use crate::operators::{OperatorConfig, OperatorEvent, SessionLog, TicsTracker};
 use crate::quant::{self, dequant_row, QuantType};
-use crate::reader::UkjFile;
+use crate::reader::{SubsFile, UkjFile};
 use crate::tokenizer::Tokenizer;
 
 pub const PAGE_SIZE: usize = 4096;
@@ -573,6 +574,10 @@ pub struct OlmoeModel {
     profile_norm_ns: Cell<u64>,
     profile_layer_ns: Cell<u64>,
     profile_moe_ns: Cell<u64>,
+    /// Rangos del payload .subs v2 (offset, bytes) en orden de carga, para
+    /// prefetch con `MADV_WILLNEED` antes del primer prefill.
+    prefetch_ranges: Vec<(u64, u64)>,
+    prefetch_done: Cell<bool>,
 }
 
 impl OlmoeModel {
@@ -591,7 +596,7 @@ impl OlmoeModel {
         verify_payload: bool,
         verify_trailer: bool,
     ) -> Result<Self> {
-        let primary = UkjFile::open(path, verify_payload, verify_trailer)?;
+        let (primary, prefetch_ranges) = Self::open_primary(path, verify_payload, verify_trailer)?;
         // F5.1: un manifiesto de arquitectura incoherente no debe llegar a
         // ejecutar el modelo. `inspect`/`verify` sí pueden abrirlo y señalar
         // el problema.
@@ -612,7 +617,13 @@ impl OlmoeModel {
 
         let mut part_files: Vec<UkjFile> = Vec::with_capacity(part_paths.len());
         for (pi, pp) in part_paths.iter().enumerate() {
-            let mut ukj_part = UkjFile::open(pp, verify_payload, verify_trailer)?;
+            let mut ukj_part = if part_paths.len() == 1 {
+                // Un solo fichero: reutiliza el primario ya abierto (también
+                // cubre el caso .subs, que no se puede releer como .ukj).
+                primary.clone()
+            } else {
+                UkjFile::open(pp, verify_payload, verify_trailer)?
+            };
             let expected_parte = (pi + 1) as u32;
             if total_parts == 1 {
                 // Compatibilidad legacy mono-fichero v1: parte ausente => 1.
@@ -923,7 +934,104 @@ impl OlmoeModel {
             profile_norm_ns: Cell::new(0),
             profile_layer_ns: Cell::new(0),
             profile_moe_ns: Cell::new(0),
+            prefetch_ranges,
+            prefetch_done: Cell::new(false),
         })
+    }
+
+    /// Abre el contenedor primario: `.ukj` normal o `.subs` v2 (que embebe la
+    /// cabecera UKJ y retargetea los offsets al payload denso).
+    fn open_primary(
+        path: &Path,
+        verify_payload: bool,
+        verify_trailer: bool,
+    ) -> Result<(UkjFile, Vec<(u64, u64)>)> {
+        let mut f = File::open(path)
+            .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", path.display())))?;
+        let mut magic = [0u8; 4];
+        f.read_exact(&mut magic)
+            .map_err(|_| Error::new(format!("{}: archivo truncado", path.display())))?;
+        drop(f);
+        if &magic == SUBS_MAGIC {
+            let subs = SubsFile::open(path, verify_payload, verify_trailer)?;
+            let mut header = subs.standalone_header()?;
+            // El .subs siempre es un único fichero, aunque el .ukj de origen
+            // estuviera partido: todos los fragmentos ya están fusionados.
+            header.partes = None;
+            header.parte = None;
+            validate_header(&header, subs.container.payload_len)?;
+            if let Some(manifest) = &header.architecture {
+                crate::arch::validate(manifest)?;
+            }
+            // El mapa de ejecución ordena la precarga: solo expertos, en su
+            // orden de carga lógica, con un techo de bytes configurable.
+            // Los offsets de las entradas v2 son relativos al payload .subs.
+            let mut prefetch: Vec<(u64, u64)> = Vec::new();
+            if subs.header.version >= 2 {
+                let budget_mb: u64 = std::env::var("CABRITA_PREFETCH_MB")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2048);
+                let mut budget = budget_mb.saturating_mul(1024 * 1024);
+                let mut entries: Vec<&crate::reader::SubsEntry> = subs
+                    .header
+                    .entries
+                    .iter()
+                    .filter(|e| e.role == "expert" && e.nbytes > 0)
+                    .collect();
+                entries.sort_by_key(|e| e.load_order);
+                for e in entries {
+                    if e.nbytes > budget {
+                        continue;
+                    }
+                    prefetch.push((e.offset, e.nbytes));
+                    budget -= e.nbytes;
+                }
+            }
+            return Ok((
+                UkjFile {
+                    container: subs.container,
+                    header,
+                },
+                prefetch,
+            ));
+        }
+        Ok((
+            UkjFile::open(path, verify_payload, verify_trailer)?,
+            Vec::new(),
+        ))
+    }
+
+    /// Precarga el mapa de ejecución del `.subs` v2 antes del primer prefill.
+    /// Está desactivada por defecto: en las medidas de F5.3 (`benchmarks/
+    /// results/subs_v2.json`) el `MADV_WILLNEED` de todo el conjunto de
+    /// expertos no mejora el prefill y añade E/S. Se activa a mano con
+    /// `CABRITA_SUBS_PREFETCH=1`. Devuelve los bytes aconsejados.
+    pub fn prefetch_execution_map(&self) -> u64 {
+        if self.prefetch_ranges.is_empty() || self.prefetch_done.replace(true) {
+            return 0;
+        }
+        if !matches!(std::env::var("CABRITA_SUBS_PREFETCH").as_deref(), Ok("1")) {
+            return 0;
+        }
+        let page = PAGE_SIZE as usize;
+        let mut touched = 0u64;
+        for &(offset, len) in &self.prefetch_ranges {
+            let Some(part) = self.parts.first() else {
+                break;
+            };
+            let start = part.payload_offset + offset as usize;
+            let aligned = start & !(page - 1);
+            let end = (start + len as usize + page - 1) & !(page - 1);
+            if end <= aligned {
+                continue;
+            }
+            let ptr = unsafe { part.mmap.as_ptr().add(aligned) as *mut std::ffi::c_void };
+            if unsafe { madvise_range(ptr, end - aligned, MADV_WILLNEED) } == 0 {
+                touched += (end - aligned) as u64;
+            }
+        }
+        touched
     }
 
     pub fn config(&self) -> &OlmoeConfig {
@@ -1626,6 +1734,7 @@ impl OlmoeModel {
                 cache.capacity
             )));
         }
+        self.prefetch_execution_map();
         let n = tokens.len();
         let hidden = self.cfg.hidden;
         let start_pos = cache.len;
@@ -1653,6 +1762,7 @@ impl OlmoeModel {
     }
 
     pub fn forward_token(&mut self, token: u32, cache: &mut KvCache) -> Result<Vec<f32>> {
+        self.prefetch_execution_map();
         self.tick_tics();
         if cache.len >= cache.capacity {
             return Err(Error::new(format!(

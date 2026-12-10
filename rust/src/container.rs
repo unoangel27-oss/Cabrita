@@ -35,6 +35,26 @@ pub fn read_container(
     verify_payload: bool,
     verify_trailer: bool,
 ) -> Result<Container> {
+    read_container_versions(
+        path,
+        magic,
+        version,
+        version,
+        verify_payload,
+        verify_trailer,
+    )
+}
+
+/// Como `read_container`, pero acepta un rango de versiones (para leer `.subs`
+/// v1 y v2 con el mismo lector).
+pub fn read_container_versions(
+    path: &Path,
+    magic: &[u8; 4],
+    version_max: u32,
+    version_min: u32,
+    verify_payload: bool,
+    verify_trailer: bool,
+) -> Result<Container> {
     let path = path.to_path_buf();
     let mut f = File::open(&path)
         .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", path.display())))?;
@@ -57,9 +77,14 @@ pub fn read_container(
         )));
     }
     let got_version = read_u32(&pre[4..8]);
-    if got_version != version {
+    if got_version > version_max || got_version < version_min {
+        let esperado = if version_min == version_max {
+            version_max.to_string()
+        } else {
+            format!("{version_min}..={version_max}")
+        };
         return Err(Error::new(format!(
-            "{}: versión {got_version} no soportada (se espera {version})",
+            "{}: versión {got_version} no soportada (se espera {esperado})",
             path.display()
         )));
     }

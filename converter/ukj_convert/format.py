@@ -37,7 +37,9 @@ TRAILER_LEN = 32
 ALIGN = 64
 
 SUBS_MAGIC = b"SUBS"
-SUBS_VERSION = 1
+# v2: mapa de ejecución (rol, afinidad, orden de carga) y payload denso.
+SUBS_VERSION = 2
+SUBS_VERSION_MIN = 1
 
 ALLOWED_DENSITIES = [f"p{i}_p" for i in range(1, 9)]
 EXPERIMENTAL_DENSITIES = [f"p{i}_p" for i in range(9, 13)]

@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::container::{read_container, Container};
+use crate::container::{read_container, read_container_versions, Container};
 use crate::error::{Error, Result};
 use crate::format::{
     validate_header, validate_subtree_index, Header, ALIGN, MAGIC, SUBS_MAGIC, SUBS_VERSION,
-    VERSION,
+    SUBS_VERSION_MIN, VERSION,
 };
 
 #[derive(Debug, Clone)]
@@ -130,6 +130,40 @@ pub struct SubsEntry {
     pub offset: u64,
     pub nbytes: u64,
     pub sha256: String,
+    /// Rol arquitectónico (`expert`, `attention`, `norm`, …). v2.
+    #[serde(default)]
+    pub role: String,
+    /// Afinidad de routing (`experts`, `router`, `shared`, `attention`, …). v2.
+    #[serde(default)]
+    pub affinity: String,
+    /// Código de densidad `p_p` del tensor. v2.
+    #[serde(default)]
+    pub density: Option<String>,
+    /// Posición en el orden de ejecución/precarga. v2.
+    #[serde(default)]
+    pub load_order: u32,
+    /// Rango de filas dentro del tensor. v2.
+    #[serde(default)]
+    pub row_start: u64,
+    #[serde(default)]
+    pub row_count: u64,
+}
+
+/// Resumen del mapa de ejecución v2.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubsExecution {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub order: String,
+    #[serde(default)]
+    pub entries: usize,
+    #[serde(default)]
+    pub roles: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub affinities: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +174,11 @@ pub struct SubsHeader {
     pub created_at: Option<String>,
     pub model_id: String,
     pub source: SubsSource,
+    #[serde(default)]
+    pub execution: Option<SubsExecution>,
+    /// Copia de la cabecera UKJ original: permite ejecutar solo con el .subs.
+    #[serde(default)]
+    pub ukj_header: Option<serde_json::Value>,
     pub entries: Vec<SubsEntry>,
 }
 
@@ -151,10 +190,11 @@ pub struct SubsFile {
 
 impl SubsFile {
     pub fn open(path: &Path, verify_payload: bool, verify_trailer: bool) -> Result<Self> {
-        let container = read_container(
+        let container = read_container_versions(
             path,
             SUBS_MAGIC,
             SUBS_VERSION,
+            SUBS_VERSION_MIN,
             verify_payload,
             verify_trailer,
         )?;
@@ -166,7 +206,7 @@ impl SubsFile {
                 path.display()
             )));
         }
-        if header.version != SUBS_VERSION {
+        if header.version > SUBS_VERSION || header.version < SUBS_VERSION_MIN {
             return Err(Error::new(format!(
                 "{}: versión .subs {} no soportada",
                 path.display(),
@@ -179,9 +219,20 @@ impl SubsFile {
                 path.display()
             )));
         }
+
+        let v2 = header.version >= 2;
+        let mut orders: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut roles: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        let mut affinities: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
         let mut cursor = 0u64;
         for e in &header.entries {
-            if e.nbytes == 0 || e.offset % ALIGN != 0 || e.offset < cursor {
+            let off_valida = if v2 {
+                e.offset == cursor
+            } else {
+                e.offset % ALIGN == 0 && e.offset >= cursor
+            };
+            if e.nbytes == 0 || !off_valida {
                 return Err(Error::new(format!(
                     "{}: entrada .subs inválida para {} sub {}",
                     path.display(),
@@ -197,6 +248,36 @@ impl SubsFile {
                     e.index
                 )));
             }
+            if v2 {
+                if !es_rol_valido(&e.role) {
+                    return Err(Error::new(format!(
+                        "{}: rol desconocido en {} sub {}: {:?}",
+                        path.display(),
+                        e.tensor,
+                        e.index,
+                        e.role
+                    )));
+                }
+                if !es_afinidad_valida(&e.affinity) {
+                    return Err(Error::new(format!(
+                        "{}: afinidad desconocida en {} sub {}: {:?}",
+                        path.display(),
+                        e.tensor,
+                        e.index,
+                        e.affinity
+                    )));
+                }
+                if !orders.insert(e.load_order) {
+                    return Err(Error::new(format!(
+                        "{}: load_order duplicado en {} sub {}",
+                        path.display(),
+                        e.tensor,
+                        e.index
+                    )));
+                }
+                *roles.entry(e.role.clone()).or_default() += 1;
+                *affinities.entry(e.affinity.clone()).or_default() += 1;
+            }
             cursor = e
                 .offset
                 .checked_add(e.nbytes)
@@ -208,12 +289,120 @@ impl SubsFile {
                 )));
             }
         }
+        if v2 {
+            if orders.len() != header.entries.len()
+                || orders.iter().any(|o| *o as usize >= header.entries.len())
+            {
+                return Err(Error::new(format!(
+                    "{}: load_order no forma una permutación",
+                    path.display()
+                )));
+            }
+            let Some(exec) = &header.execution else {
+                return Err(Error::new(format!(
+                    "{}: .subs v2 sin mapa de ejecución",
+                    path.display()
+                )));
+            };
+            if exec.version != 1 || exec.entries != header.entries.len() {
+                return Err(Error::new(format!(
+                    "{}: mapa de ejecución incoherente (version {} · {} entradas)",
+                    path.display(),
+                    exec.version,
+                    exec.entries
+                )));
+            }
+            if exec.roles != roles || exec.affinities != affinities {
+                return Err(Error::new(format!(
+                    "{}: los recuentos del mapa de ejecución no coinciden",
+                    path.display()
+                )));
+            }
+            if header.ukj_header.is_none() {
+                return Err(Error::new(format!(
+                    "{}: .subs v2 sin cabecera UKJ embebida",
+                    path.display()
+                )));
+            }
+        }
         Ok(Self { container, header })
     }
 
     pub fn path(&self) -> &Path {
         &self.container.path
     }
+
+    /// Cabecera UKJ autocontenida con los offsets retargeteados al payload
+    /// denso del `.subs` v2. Permite abrir el modelo sin el `.ukj`.
+    pub fn standalone_header(&self) -> Result<Header> {
+        if self.header.version < 2 {
+            return Err(Error::new(
+                "el .subs v1 no contiene mapa de ejecución; regenéralo con 'cabrita subs extract'",
+            ));
+        }
+        let embedded = self
+            .header
+            .ukj_header
+            .as_ref()
+            .ok_or_else(|| Error::new("el .subs no embebe la cabecera UKJ"))?;
+        let mut header: Header = serde_json::from_value(embedded.clone())
+            .map_err(|e| Error::new(format!("cabecera UKJ embebida inválida: {e}")))?;
+        if header.model.id != self.header.model_id {
+            return Err(Error::new("la cabecera embebida pertenece a otro model_id"));
+        }
+        header.payload.length = self.container.payload_len;
+        header.payload.sha256 = Some(self.container.payload_sha.clone());
+
+        let mut by_tensor: std::collections::HashMap<&str, Vec<&SubsEntry>> =
+            std::collections::HashMap::new();
+        for e in &self.header.entries {
+            by_tensor.entry(e.tensor.as_str()).or_default().push(e);
+        }
+        for t in &mut header.tensors {
+            let mut list = by_tensor
+                .remove(t.name.as_str())
+                .ok_or_else(|| Error::new(format!("tensor '{}' sin entradas .subs", t.name)))?;
+            list.sort_by_key(|e| e.index);
+            if list.len() != t.subs.len() || list.is_empty() {
+                return Err(Error::new(format!(
+                    "tensor '{}': {} entradas .subs para {} subparámetros",
+                    t.name,
+                    list.len(),
+                    t.subs.len()
+                )));
+            }
+            let base = list[0].offset;
+            let mut total = 0u64;
+            for (i, (s, e)) in t.subs.iter_mut().zip(list.iter()).enumerate() {
+                if e.index as usize != i {
+                    return Err(Error::new(format!(
+                        "tensor '{}': índices .subs no consecutivos",
+                        t.name
+                    )));
+                }
+                s.byte_offset = e.offset - base;
+                s.nbytes = e.nbytes;
+                total += e.nbytes;
+            }
+            t.offset = base;
+            t.nbytes = total;
+        }
+        Ok(header)
+    }
+}
+
+fn es_rol_valido(role: &str) -> bool {
+    matches!(
+        role,
+        "expert" | "attention" | "router" | "shared" | "embedding" | "output" | "norm" | "other"
+    )
+}
+
+fn es_afinidad_valida(affinity: &str) -> bool {
+    matches!(
+        affinity,
+        "embedding" | "norm" | "attention" | "router" | "shared" | "dense" | "experts" | "output"
+    )
 }
 
 /// Nombre de fichero para una parte de un modelo repartido.

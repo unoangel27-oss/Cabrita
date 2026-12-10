@@ -175,6 +175,154 @@ fn subs_extract_verify_and_repair() {
     assert!(verify_subs(&ukj, Some(&subs), None).unwrap().ok);
 }
 
+/// Reescribe la cabecera JSON de un contenedor (`.ukj` o `.subs`) aplicando
+/// sustituciones de igual longitud y recalculando el SHA de cabecera y de
+/// archivo. Sirve para inyectar mapas de ejecución corruptos sin tocar el
+/// payload.
+fn patch_container_header(path: &Path, pairs: &[(&str, &str)]) {
+    let mut bytes = fs::read(path).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let start = 88;
+    let header = String::from_utf8(bytes[start..start + header_len].to_vec()).unwrap();
+    let mut patched = header.clone();
+    for (old, new) in pairs {
+        assert_eq!(old.len(), new.len(), "sustitución de distinta longitud");
+        assert!(
+            patched.contains(old),
+            "no se encontró {old:?} en la cabecera"
+        );
+        patched = patched.replace(old, new);
+    }
+    assert_eq!(patched.len(), header.len());
+    bytes[start..start + header_len].copy_from_slice(patched.as_bytes());
+    let digest = Sha256::digest(patched.as_bytes());
+    bytes[16..48].copy_from_slice(&digest);
+    let total = bytes.len() - 32;
+    let file_digest = Sha256::digest(&bytes[..total]);
+    bytes[total..].copy_from_slice(&file_digest);
+    fs::write(path, &bytes).unwrap();
+}
+
+#[test]
+fn subs_v2_es_un_mapa_de_ejecucion_ejecutable() {
+    use cabrita::model::{KvCache, OlmoeModel};
+
+    let dir = tempdir().unwrap();
+    let ukj = fixture("tiny-olmoe-continue.ukj");
+    let subs = dir.path().join("subs.subs");
+    let before = Sha256::digest(fs::read(&ukj).unwrap());
+    extract_subs(&ukj, Some(&subs), None, true).unwrap();
+    let after = Sha256::digest(fs::read(&ukj).unwrap());
+    assert_eq!(before, after, "extraer el .subs no debe tocar el .ukj");
+
+    let sf = SubsFile::open(&subs, false, false).unwrap();
+    assert_eq!(sf.header.version, 2);
+    let exec = sf.header.execution.as_ref().expect("mapa de ejecución");
+    assert_eq!(exec.version, 1);
+    assert_eq!(exec.payload, "denso");
+    assert_eq!(exec.order, "load_order");
+    assert_eq!(exec.entries, sf.header.entries.len());
+    assert!(sf.header.ukj_header.is_some());
+    let roles: Vec<&str> = sf.header.entries.iter().map(|e| e.role.as_str()).collect();
+    assert!(roles.iter().all(|r| !r.is_empty()));
+    assert!(roles.contains(&"expert"));
+    let mut orders: Vec<u32> = sf.header.entries.iter().map(|e| e.load_order).collect();
+    orders.sort_unstable();
+    assert_eq!(orders, (0..orders.len() as u32).collect::<Vec<_>>());
+    // Payload denso: los offsets son contiguos y empiezan en 0.
+    let mut cursor = 0u64;
+    for e in &sf.header.entries {
+        assert_eq!(e.offset, cursor);
+        cursor += e.nbytes;
+    }
+    assert_eq!(cursor, sf.container.payload_len);
+    assert!(verify_subs(&ukj, Some(&subs), None).unwrap().ok);
+
+    // Ejecuta el modelo solo con el .subs y compara logits bit a bit.
+    let cfg = OlmoeModel::open(&ukj).unwrap().config().clone();
+    let mut from_ukj = OlmoeModel::open(&ukj).unwrap();
+    let mut from_subs = OlmoeModel::open(&subs).unwrap();
+    let mut cache_ukj = KvCache::new(cfg.layers, cfg.kv_heads, cfg.head_dim, 16);
+    let mut cache_subs = KvCache::new(cfg.layers, cfg.kv_heads, cfg.head_dim, 16);
+    let prompt: Vec<u32> = vec![1, 2, 3, 4];
+    let a = from_ukj
+        .forward_tokens_sequential(&prompt, &mut cache_ukj)
+        .unwrap();
+    let b = from_subs
+        .forward_tokens_sequential(&prompt, &mut cache_subs)
+        .unwrap();
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x.to_bits(), y.to_bits(), "logit {i}: {x} vs {y}");
+    }
+}
+
+#[test]
+fn subs_v2_rechaza_mapas_incoherentes() {
+    let dir = tempdir().unwrap();
+    let ukj = fixture("tiny-olmoe-continue.ukj");
+
+    // load_order duplicado: deja de ser una permutación.
+    let dup = dir.path().join("dup.subs");
+    extract_subs(&ukj, Some(&dup), None, true).unwrap();
+    let sf = SubsFile::open(&dup, false, false).unwrap();
+    let first = sf.header.entries[0].load_order;
+    let second = sf.header.entries[2].load_order;
+    assert!(first < 10 && second < 10 && first != second);
+    // Se incluye la coma para no confundir `1` con `10`, y ambos valores
+    // tienen un dígito para conservar la longitud de la cabecera.
+    patch_container_header(
+        &dup,
+        &[(
+            &format!("\"load_order\":{second},"),
+            &format!("\"load_order\":{first},"),
+        )],
+    );
+    let status = verify_subs(&ukj, Some(&dup), None).unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.status, "invalid");
+    assert!(status.message.contains("load_order"), "{}", status.message);
+
+    // Rol desconocido en una entrada de expertos.
+    let bad_role = dir.path().join("role.subs");
+    extract_subs(&ukj, Some(&bad_role), None, true).unwrap();
+    patch_container_header(&bad_role, &[("\"role\":\"expert\"", "\"role\":\"experx\"")]);
+    let status = verify_subs(&ukj, Some(&bad_role), None).unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.status, "invalid");
+    assert!(status.message.contains("rol"), "{}", status.message);
+
+    // Recuento del mapa distinto al real.
+    let bad_exec = dir.path().join("exec.subs");
+    extract_subs(&ukj, Some(&bad_exec), None, true).unwrap();
+    let entries = SubsFile::open(&bad_exec, false, false).unwrap();
+    let n = entries.header.entries.len();
+    patch_container_header(
+        &bad_exec,
+        &[(
+            &format!("\"entries\":{n}"),
+            &format!("\"entries\":{}", n + 1),
+        )],
+    );
+    let status = verify_subs(&ukj, Some(&bad_exec), None).unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.status, "invalid");
+}
+
+#[test]
+fn subs_v1_sigue_siendo_legible() {
+    let ukj = fixture("tiny.ukj");
+    let v1 = fixture("tiny.subs");
+    let sf = SubsFile::open(&v1, false, false).unwrap();
+    assert_eq!(sf.header.version, 1);
+    assert!(sf.header.execution.is_none());
+    assert!(sf.header.ukj_header.is_none());
+    assert!(verify_subs(&ukj, Some(&v1), None).unwrap().ok);
+    // Sin mapa de ejecución no se puede ejecutar en solitario: se pide regenerar.
+    let err = sf.standalone_header().unwrap_err().to_string();
+    assert!(err.contains("v1"), "{err}");
+}
+
 #[test]
 fn desynced_subs_is_repaired() {
     let dir = tempdir().unwrap();

@@ -10,7 +10,7 @@ from .container import (
     iter_range,
     open_subs,
     open_ukj,
-    plan_subs_payload,
+    plan_subs_execution,
 )
 from .format import (
     ALIGN,
@@ -19,6 +19,7 @@ from .format import (
     SUBS_VERSION,
     UkjError,
     json_bytes,
+    tensor_role,
     utc_now,
 )
 
@@ -66,8 +67,12 @@ def extract_subs(
         raise UkjError(f"el .subs ya existe: {target} (usa --force)")
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
 
-    entries, payload_len = plan_subs_payload(ukj.header)
-    log(f".subs: {len(entries)} subparámetros, {payload_len / 1e9:.2f} GB…")
+    entries, payload_len, execution = plan_subs_execution(ukj.header)
+    log(
+        f".subs v{SUBS_VERSION}: {len(entries)} subparámetros, "
+        f"{payload_len / 1e9:.2f} GB, mapa de ejecución "
+        f"{execution['affinities']}…"
+    )
 
     # Pasada 1: checksum de cada subparámetro leído del .ukj.
     with open(ukj.path, "rb") as src:
@@ -90,6 +95,10 @@ def extract_subs(
             "payload_sha256": ukj.payload_sha256,
             "payload_len": ukj.payload_len,
         },
+        "execution": execution,
+        # Cabecera original completa: permite abrir el modelo solo con el
+        # .subs (tokenizer, arquitectura, rutas y estructura de tensores).
+        "ukj_header": ukj.header,
         "entries": entries,
     }
     header_bytes = json_bytes(header)
@@ -115,12 +124,12 @@ def extract_subs(
             h_file.update(header_bytes)
             cursor = 0
             for e in entries:
-                pad = e["offset"] - cursor
-                if pad:
-                    zeros = b"\0" * pad
-                    out.write(zeros)
-                    h_payload.update(zeros)
-                    h_file.update(zeros)
+                # v2 es denso: los subparámetros van seguidos, sin relleno.
+                if e["offset"] != cursor:
+                    raise UkjError(
+                        f"mapa de ejecución no contiguo en {e['tensor']} "
+                        f"sub {e['index']}: {e['offset']} != {cursor}"
+                    )
                 abs_off = ukj.payload_offset + e["byte_offset"]
                 for b in iter_range(src, abs_off, e["nbytes"]):
                     out.write(b)
@@ -180,6 +189,57 @@ def extract_subs(
     return target
 
 
+def _validate_execution(h: Dict[str, Any], ukj_header: Dict[str, Any]) -> Optional[str]:
+    """Comprueba el mapa de ejecución v2 contra la cabecera embebida."""
+    embedded = h.get("ukj_header")
+    if not isinstance(embedded, dict):
+        return "el .subs v2 no embebe la cabecera del .ukj"
+    if (embedded.get("model") or {}).get("id") != (ukj_header.get("model") or {}).get("id"):
+        return "la cabecera embebida pertenece a otro modelo"
+    by_tensor = {t["name"]: t for t in embedded.get("tensors") or []}
+    if set(by_tensor) != {t["name"] for t in ukj_header["tensors"]}:
+        return "el índice embebido no coincide con los tensores del .ukj"
+    execution = h.get("execution") or {}
+    if int(execution.get("version", 0)) != 1:
+        return "mapa de ejecución desconocido (se espera version=1)"
+    entries = h.get("entries") or []
+    if int(execution.get("entries", -1)) != len(entries):
+        return "el mapa de ejecución no declara todas las entradas"
+    roles: Dict[str, int] = {}
+    affinities: Dict[str, int] = {}
+    seen_order = set()
+    for e in entries:
+        tensor = by_tensor.get(e.get("tensor"))
+        if tensor is None:
+            return f"entrada de un tensor ausente en el índice: {e.get('tensor')}"
+        role = e.get("role")
+        if role != tensor_role(tensor["name"]):
+            return (
+                f"rol incoherente en {e.get('tensor')} sub {e.get('index')}: "
+                f"{role!r}"
+            )
+        if e.get("affinity") not in (
+            "embedding", "norm", "attention", "router", "shared",
+            "dense", "experts", "output",
+        ):
+            return f"afinidad desconocida en {e.get('tensor')}: {e.get('affinity')!r}"
+        order = int(e.get("load_order", -1))
+        if order < 0 or order >= len(entries) or order in seen_order:
+            return f"orden de carga inválido en {e.get('tensor')} sub {e.get('index')}"
+        seen_order.add(order)
+        roles[role] = roles.get(role, 0) + 1
+        affinities[e["affinity"]] = affinities.get(e["affinity"], 0) + 1
+        if int(e.get("row_start", -1)) < 0 or int(e.get("row_count", -1)) < 0:
+            return f"filas inválidas en {e.get('tensor')} sub {e.get('index')}"
+    if int(execution.get("entries", 0)) != len(seen_order):
+        return "load_order no forma una permutación completa"
+    if (execution.get("roles") or {}) != roles:
+        return "los recuentos de rol del mapa no coinciden"
+    if (execution.get("affinities") or {}) != affinities:
+        return "los recuentos de afinidad del mapa no coinciden"
+    return None
+
+
 def verify_subs(
     ukj_path: str,
     subs_path: Optional[str] = None,
@@ -221,11 +281,22 @@ def verify_subs(
             "message": "el .subs está desincronizado con el .ukj actual",
         }
 
+    version = int(h.get("version", 1))
+    if version >= 2:
+        problem = _validate_execution(h, ukj.header)
+        if problem:
+            return {
+                "ok": False,
+                "status": "invalid",
+                "path": target,
+                "message": problem,
+            }
+
     expected = _entry_map(ukj.header)
     seen = set()
     cursor = 0
     with open(target, "rb") as f:
-        for e in h.get("entries") or []:
+        for pos, e in enumerate(h.get("entries") or []):
             key = (e.get("tensor"), int(e.get("index", -1)))
             if key in seen:
                 return {
@@ -251,7 +322,25 @@ def verify_subs(
                     "message": f"tamaño distinto para {key}",
                 }
             off = int(e.get("offset", -1))
-            if off < cursor or off % ALIGN != 0:
+            if version >= 2:
+                if off != cursor:
+                    return {
+                        "ok": False,
+                        "status": "invalid",
+                        "path": target,
+                        "message": (
+                            f"payload v2 no contiguo en {key}: offset {off}, "
+                            f"se esperaba {cursor}"
+                        ),
+                    }
+                if not 0 <= int(e.get("load_order", -1)) < len(h.get("entries") or []):
+                    return {
+                        "ok": False,
+                        "status": "invalid",
+                        "path": target,
+                        "message": f"load_order fuera de rango en {key}",
+                    }
+            elif off < cursor or off % ALIGN != 0:
                 return {
                     "ok": False,
                     "status": "invalid",

@@ -16,6 +16,7 @@ from .format import (
     PREAMBLE_LEN,
     SUBS_MAGIC,
     SUBS_VERSION,
+    SUBS_VERSION_MIN,
     TRAILER_LEN,
     VERSION,
     UkjError,
@@ -44,7 +45,9 @@ class ContainerFile:
         return self.payload_offset + self.payload_len + TRAILER_LEN
 
 
-def _parse_preamble(f, path: str, magic: bytes, version: int) -> tuple[int, str, int, str]:
+def _parse_preamble(
+    f, path: str, magic: bytes, version: int, min_version: int = 0
+) -> tuple[int, str, int, str]:
     raw = read_exact(f, PREAMBLE_LEN)
     try:
         got_magic, got_version, header_len, header_sha, payload_len, payload_sha = (
@@ -57,9 +60,10 @@ def _parse_preamble(f, path: str, magic: bytes, version: int) -> tuple[int, str,
             f"{path}: no es un contenedor {magic.decode('ascii')} "
             f"(magic {got_magic!r})"
         )
-    if got_version != version:
+    if got_version > version or got_version < min_version:
+        esperado = f"{version}" if min_version in (0, version) else f"{min_version}..{version}"
         raise UkjError(
-            f"{path}: versión {got_version} no soportada (se espera {version})"
+            f"{path}: versión {got_version} no soportada (se espera {esperado})"
         )
     if header_len <= 0 or header_len > MAX_HEADER:
         raise UkjError(f"{path}: tamaño de cabecera inválido ({header_len})")
@@ -71,14 +75,16 @@ def _parse_preamble(f, path: str, magic: bytes, version: int) -> tuple[int, str,
     )
 
 
-def _load(path: str, magic: bytes, version: int) -> tuple[ContainerFile, BinaryIO]:
+def _load(
+    path: str, magic: bytes, version: int, min_version: int = 0
+) -> tuple[ContainerFile, BinaryIO]:
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise UkjError(f"no existe el archivo: {path}")
     f = open(path, "rb")
     try:
         header_len, header_sha, payload_len, payload_sha = _parse_preamble(
-            f, path, magic, version
+            f, path, magic, version, min_version
         )
         header_bytes = read_exact(f, header_len)
         got_header_sha = hashlib.sha256(header_bytes).hexdigest()
@@ -163,7 +169,7 @@ def open_ukj(path: str, verify_payload: bool = False, verify_trailer: bool = Tru
 
 
 def open_subs(path: str, verify_payload: bool = True) -> ContainerFile:
-    obj, f = _load(path, SUBS_MAGIC, SUBS_VERSION)
+    obj, f = _load(path, SUBS_MAGIC, SUBS_VERSION, SUBS_VERSION_MIN)
     try:
         if obj.header.get("format") != "SUBS":
             raise UkjError(f"{obj.path}: la cabecera no declara format=SUBS")
@@ -228,7 +234,11 @@ def subs_entries(header: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def plan_subs_payload(header: Dict[str, Any]) -> tuple[List[Dict[str, Any]], int]:
-    """Asigna offsets alineados dentro del payload .subs."""
+    """Asigna offsets alineados dentro del payload .subs (formato v1).
+
+    Se conserva para poder escribir/leer .subs v1; el formato v2 usa
+    `plan_subs_execution` (payload denso y mapa de ejecución).
+    """
     entries: List[Dict[str, Any]] = []
     cursor = 0
     for e in subs_entries(header):
@@ -238,3 +248,118 @@ def plan_subs_payload(header: Dict[str, Any]) -> tuple[List[Dict[str, Any]], int
         entries.append(item)
         cursor += item["nbytes"]
     return entries, cursor
+
+
+def plan_subs_execution(
+    header: Dict[str, Any],
+) -> tuple[List[Dict[str, Any]], int, Dict[str, Any]]:
+    """Payload denso v2 + rol, afinidad y orden de carga por subparámetro.
+
+    El payload v2 concatena los subparámetros en el orden del índice de
+    tensores, sin relleno entre ellos: cada tensor queda contiguo y el
+    runtime puede ejecutarlo sin traducir offsets. `load_order` ordena la
+    precarga por capa y, dentro de cada capa, por fase de ejecución
+    (atención → router → compartidos → expertos por experto).
+    """
+    from .format import tensor_role
+
+    default = str(header["densities"].get("default") or "p1_p")
+    affinity_by_role = {
+        "expert": "experts",
+        "router": "router",
+        "shared": "shared",
+        "attention": "attention",
+        "embedding": "embedding",
+        "output": "output",
+        "norm": "norm",
+        "other": "dense",
+    }
+    order_by_role = {
+        "embedding": 0,
+        "norm": 1,
+        "attention": 2,
+        "router": 3,
+        "shared": 4,
+        "expert": 5,
+        "other": 4,
+        "output": 8,
+    }
+    phase_rank = {"attn_norm": 1, "attention": 2, "ffn_norm": 2, "router": 3,
+                  "shared": 4, "dense": 4, "expert": 5, "output_norm": 7,
+                  "output": 8}
+
+    def layer_of(name: str) -> int:
+        if name.startswith("blk."):
+            try:
+                return int(name.split(".", 2)[1])
+            except (IndexError, ValueError):
+                return 0
+        return -1 if name == "token_embd.weight" else 10**6
+
+    def phase_of(name: str, role: str) -> int:
+        base = name.split(".c", 1)[0]
+        if base.endswith("attn_norm.weight"):
+            return phase_rank["attn_norm"]
+        if base.endswith("ffn_norm.weight"):
+            return phase_rank["ffn_norm"]
+        if name.startswith("blk.") and (
+            role in ("attention", "router", "shared", "expert", "other")
+        ):
+            return phase_rank.get(role, 4)
+        if base.endswith("output_norm.weight"):
+            return phase_rank["output_norm"]
+        return phase_rank.get(role, 5)
+
+    # Orden lógico de ejecución por entrada.
+    keyed: List[tuple[tuple[int, int, int, int], Dict[str, Any]]] = []
+    dense_cursor = 0
+    tensor_rank = 0
+    for t in header["tensors"]:
+        role = tensor_role(t["name"])
+        affinity = affinity_by_role.get(role, "dense")
+        base = int(t["offset"])
+        subs = sorted(t.get("subs") or [], key=lambda s: int(s["index"]))
+        for s in subs:
+            item = {
+                "tensor": t["name"],
+                "index": int(s["index"]),
+                "offset": dense_cursor,
+                "nbytes": int(s["nbytes"]),
+                "byte_offset": base + int(s["byte_offset"]),
+                "row_start": int(s.get("row_start", 0)),
+                "row_count": int(s.get("row_count", 0)),
+                "role": role,
+                "density": str(t.get("density") or default),
+                "affinity": affinity,
+            }
+            dense_cursor += item["nbytes"]
+            key = (
+                layer_of(t["name"]),
+                phase_of(t["name"], role),
+                int(s["index"]) if role == "expert" else tensor_rank,
+                tensor_rank if role == "expert" else int(s["index"]),
+            )
+            keyed.append((key, item))
+        tensor_rank += 1
+
+    keyed.sort(key=lambda pair: pair[0])
+    for order, (_, item) in enumerate(keyed):
+        item["load_order"] = order
+    # La lista va en orden de payload (offset denso); load_order es la
+    # permutación de ejecución/precarga.
+    entries = sorted((item for _, item in keyed), key=lambda e: e["offset"])
+
+    affinities: Dict[str, int] = {}
+    roles: Dict[str, int] = {}
+    for e in entries:
+        affinities[e["affinity"]] = affinities.get(e["affinity"], 0) + 1
+        roles[e["role"]] = roles.get(e["role"], 0) + 1
+    execution = {
+        "version": 1,
+        "payload": "denso",
+        "order": "load_order",
+        "entries": len(entries),
+        "roles": roles,
+        "affinities": affinities,
+    }
+    return entries, dense_cursor, execution

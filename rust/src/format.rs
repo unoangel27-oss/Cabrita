@@ -10,7 +10,10 @@ pub const PREAMBLE_LEN: u64 = 88;
 pub const TRAILER_LEN: u64 = 32;
 pub const ALIGN: u64 = 64;
 pub const SUBS_MAGIC: &[u8; 4] = b"SUBS";
-pub const SUBS_VERSION: u32 = 1;
+/// v2: mapa de ejecución (rol, afinidad, orden de carga) y payload denso.
+pub const SUBS_VERSION: u32 = 2;
+/// Los `.subs` v1 siguen siendo legibles; solo se regeneran para v2.
+pub const SUBS_VERSION_MIN: u32 = 1;
 pub const MAX_HEADER: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

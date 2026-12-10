@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,8 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::checkpoint::save_checkpoint;
 use crate::error::{Error, Result};
-use crate::format::{ALIGN, PREAMBLE_LEN, SUBS_MAGIC, SUBS_VERSION, TRAILER_LEN};
-use crate::reader::{subs_path_for, SubsEntry, SubsFile, SubsHeader, SubsSource, UkjFile};
+use crate::format::{density_role, ALIGN, PREAMBLE_LEN, SUBS_MAGIC, SUBS_VERSION, TRAILER_LEN};
+use crate::reader::{
+    subs_path_for, SubsEntry, SubsExecution, SubsFile, SubsHeader, SubsSource, UkjFile,
+};
 
 const BUF: usize = 16 * 1024 * 1024;
 
@@ -38,6 +40,65 @@ struct Planned {
     offset: u64,
     nbytes: u64,
     sha256: String,
+    role: String,
+    affinity: String,
+    density: Option<String>,
+    load_order: u32,
+    row_start: u64,
+    row_count: u64,
+}
+
+fn subs_affinity(role: &str) -> &'static str {
+    match role {
+        "expert" => "experts",
+        "router" => "router",
+        "shared" => "shared",
+        "attention" => "attention",
+        "embedding" => "embedding",
+        "output" => "output",
+        "norm" => "norm",
+        _ => "dense",
+    }
+}
+
+fn layer_of(name: &str) -> i64 {
+    if let Some(rest) = name.strip_prefix("blk.") {
+        if let Some((n, _)) = rest.split_once('.') {
+            if let Ok(v) = n.parse::<i64>() {
+                return v;
+            }
+        }
+    }
+    if name == "token_embd.weight" {
+        -1
+    } else {
+        1_000_000
+    }
+}
+
+fn exec_phase(name: &str, role: &str) -> i64 {
+    let base = name.split(".c").next().unwrap_or(name);
+    if base.ends_with("attn_norm.weight") {
+        return 1;
+    }
+    if base.ends_with("ffn_norm.weight") {
+        return 2;
+    }
+    if base.ends_with("output_norm.weight") {
+        return 7;
+    }
+    if base.ends_with("_norm.weight") {
+        return 1;
+    }
+    match role {
+        "embedding" => 0,
+        "attention" => 2,
+        "router" => 3,
+        "shared" | "other" => 4,
+        "expert" => 5,
+        "output" => 8,
+        _ => 4,
+    }
 }
 
 fn sha_bytes(value: &str) -> Result<[u8; 32]> {
@@ -69,25 +130,6 @@ fn make_preamble(
     Ok(out)
 }
 
-fn write_zeros<W: Write>(out: &mut W, mut n: u64) -> Result<()> {
-    let zeros = [0u8; 4096];
-    while n > 0 {
-        let k = std::cmp::min(n, zeros.len() as u64) as usize;
-        out.write_all(&zeros[..k])?;
-        n -= k as u64;
-    }
-    Ok(())
-}
-
-fn update_zeros(h: &mut Sha256, mut n: u64) {
-    let zeros = [0u8; 4096];
-    while n > 0 {
-        let k = std::cmp::min(n, zeros.len() as u64) as usize;
-        h.update(&zeros[..k]);
-        n -= k as u64;
-    }
-}
-
 pub fn extract_subs(
     ukj_path: &Path,
     out_path: Option<&Path>,
@@ -111,15 +153,36 @@ pub fn extract_subs(
         }
     }
 
+    // Payload v2 denso: subparámetros consecutivos en el orden del índice de
+    // tensores. Cada tensor queda contiguo, sin relleno entre subparámetros.
     let mut planned: Vec<Planned> = Vec::new();
     let mut cursor = 0u64;
+    let mut tensor_rank = 0usize;
+    // Clave de ejecución por entrada: (capa, fase, sub, orden de tensor).
+    let mut order_keys: Vec<((i64, i64, u64, usize), usize)> = Vec::new();
     for t in &ukj.header.tensors {
+        let role = density_role(&t.name).to_string();
+        let affinity = subs_affinity(&role).to_string();
         for s in &t.subs {
-            cursor = cursor.div_ceil(ALIGN) * ALIGN;
             let ukj_offset = t
                 .offset
                 .checked_add(s.byte_offset)
                 .ok_or_else(|| Error::new("offset de subparámetro desbordado"))?;
+            let key = (
+                layer_of(&t.name),
+                exec_phase(&t.name, &role),
+                if role == "expert" {
+                    s.index as u64
+                } else {
+                    tensor_rank as u64
+                },
+                if role == "expert" {
+                    tensor_rank
+                } else {
+                    s.index as usize
+                },
+            );
+            order_keys.push((key, planned.len()));
             planned.push(Planned {
                 tensor: t.name.clone(),
                 index: s.index,
@@ -127,9 +190,20 @@ pub fn extract_subs(
                 offset: cursor,
                 nbytes: s.nbytes,
                 sha256: String::new(),
+                role: role.clone(),
+                affinity: affinity.clone(),
+                density: t.density.clone(),
+                load_order: 0,
+                row_start: s.row_start,
+                row_count: s.row_count,
             });
             cursor += s.nbytes;
         }
+        tensor_rank += 1;
+    }
+    order_keys.sort_by_key(|(key, _)| *key);
+    for (order, (_, idx)) in order_keys.iter().enumerate() {
+        planned[*idx].load_order = order as u32;
     }
     let payload_len = cursor;
 
@@ -139,9 +213,7 @@ pub fn extract_subs(
     let mut pos = 0u64;
     let mut buf = vec![0u8; BUF];
     for e in &mut planned {
-        if e.offset > pos {
-            update_zeros(&mut h_payload, e.offset - pos);
-        }
+        debug_assert_eq!(e.offset, pos);
         src.seek(SeekFrom::Start(ukj.container.payload_offset + e.ukj_offset))?;
         let mut h = Sha256::new();
         let mut remaining = e.nbytes;
@@ -174,6 +246,27 @@ pub fn extract_subs(
             payload_sha256: ukj.container.payload_sha.clone(),
             payload_len: ukj.container.payload_len,
         },
+        execution: Some(SubsExecution {
+            version: 1,
+            payload: "denso".to_string(),
+            order: "load_order".to_string(),
+            entries: planned.len(),
+            roles: {
+                let mut m = BTreeMap::new();
+                for e in &planned {
+                    *m.entry(e.role.clone()).or_insert(0u64) += 1;
+                }
+                m
+            },
+            affinities: {
+                let mut m = BTreeMap::new();
+                for e in &planned {
+                    *m.entry(e.affinity.clone()).or_insert(0u64) += 1;
+                }
+                m
+            },
+        }),
+        ukj_header: Some(serde_json::to_value(&ukj.header)?),
         entries: planned
             .iter()
             .map(|e| SubsEntry {
@@ -182,6 +275,12 @@ pub fn extract_subs(
                 offset: e.offset,
                 nbytes: e.nbytes,
                 sha256: e.sha256.clone(),
+                role: e.role.clone(),
+                affinity: e.affinity.clone(),
+                density: e.density.clone(),
+                load_order: e.load_order,
+                row_start: e.row_start,
+                row_count: e.row_count,
             })
             .collect(),
     };
@@ -211,10 +310,8 @@ pub fn extract_subs(
         let mut src = ukj.container.open_file()?;
         let mut pos = 0u64;
         for e in &planned {
-            if e.offset > pos {
-                let pad = e.offset - pos;
-                write_zeros(&mut out, pad)?;
-                update_zeros(&mut h_file, pad);
+            if e.offset != pos {
+                return Err(Error::new("mapa de ejecución no contiguo"));
             }
             src.seek(SeekFrom::Start(ukj.container.payload_offset + e.ukj_offset))?;
             let mut remaining = e.nbytes;
@@ -389,7 +486,12 @@ pub fn verify_subs(
                 action: None,
             });
         }
-        if e.offset < cursor || e.offset % ALIGN != 0 {
+        let offset_ok = if subs.header.version >= 2 {
+            e.offset == cursor
+        } else {
+            e.offset >= cursor && e.offset % ALIGN == 0
+        };
+        if !offset_ok {
             return Ok(SubsStatus {
                 ok: false,
                 status: "invalid".to_string(),

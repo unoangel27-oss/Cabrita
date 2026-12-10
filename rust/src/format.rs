@@ -337,6 +337,22 @@ pub fn density_role(name: &str) -> &'static str {
     }
 }
 
+/// Afinidad de routing que consume una copia según su rol. Es la única
+/// correspondencia válida: el mapa de ejecución del `.subs` v2 la declara
+/// explícitamente y el lector la contrasta con el rol.
+pub fn subs_affinity(role: &str) -> &'static str {
+    match role {
+        "expert" => "experts",
+        "router" => "router",
+        "shared" => "shared",
+        "attention" => "attention",
+        "embedding" => "embedding",
+        "output" => "output",
+        "norm" => "norm",
+        _ => "dense",
+    }
+}
+
 fn strip_continued_suffix(name: &str) -> &str {
     if let Some((base, tail)) = name.rsplit_once(".c") {
         if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {

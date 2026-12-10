@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
@@ -203,6 +204,43 @@ fn patch_container_header(path: &Path, pairs: &[(&str, &str)]) {
     fs::write(path, &bytes).unwrap();
 }
 
+/// Reescribe la cabecera de un `.subs` mutando el JSON y reconstruye el
+/// contenedor (preámbulo, cabecera, payload y SHA de archivo). Permite inyectar
+/// mapas incoherentes cuyo JSON cambia de longitud, cosa que
+/// `patch_container_header` no puede.
+fn rewrite_subs_header(path: &Path, mutate: impl FnOnce(&mut serde_json::Value)) {
+    let bytes = fs::read(path).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let payload_offset = 88 + header_len;
+    let payload = &bytes[payload_offset..bytes.len() - 32];
+    let mut header: serde_json::Value = serde_json::from_slice(&bytes[88..payload_offset]).unwrap();
+    mutate(&mut header);
+    let header = serde_json::to_vec(&header).unwrap();
+    let header_sha = Sha256::digest(&header);
+    let payload_sha = Sha256::digest(payload);
+
+    let mut out = Vec::with_capacity(88 + header.len() + payload.len() + 32);
+    out.extend_from_slice(b"SUBS");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_sha);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload_sha);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    let file_sha = Sha256::digest(&out);
+    out.extend_from_slice(&file_sha);
+    fs::write(path, &out).unwrap();
+}
+
+/// Mapa de ejecución de referencia del fixture `tiny-olmoe-continue.ukj`.
+/// Lo comparten el test de Rust y el de Python: si un lado cambia el
+/// `load_order`, el suyo falla.
+fn execution_map_golden() -> serde_json::Value {
+    let raw = fs::read_to_string(fixture("tiny-execution-map.json")).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 #[test]
 fn subs_v2_es_un_mapa_de_ejecucion_ejecutable() {
     use cabrita::model::{KvCache, OlmoeModel};
@@ -307,6 +345,111 @@ fn subs_v2_rechaza_mapas_incoherentes() {
     let status = verify_subs(&ukj, Some(&bad_exec), None).unwrap();
     assert!(!status.ok);
     assert_eq!(status.status, "invalid");
+}
+
+#[test]
+fn subs_v2_rechaza_rol_y_afinidad_incoherentes() {
+    let dir = tempdir().unwrap();
+    let ukj = fixture("tiny-olmoe-continue.ukj");
+
+    // Hallazgo 1 de la auditoría: mover la afinidad de una copia (embedding →
+    // dense) cuadrando los recuentos del resumen pasaba como válido. El rol y
+    // la afinidad tienen que casar.
+    let affinity = dir.path().join("affinity.subs");
+    extract_subs(&ukj, Some(&affinity), None, true).unwrap();
+    rewrite_subs_header(&affinity, |h| {
+        let entries = h["entries"].as_array_mut().unwrap();
+        for e in entries.iter_mut() {
+            if e["role"] == "embedding" {
+                e["affinity"] = serde_json::json!("dense");
+                break;
+            }
+        }
+        let counts = h["execution"]["affinities"].as_object_mut().unwrap();
+        let emb = counts["embedding"].as_u64().unwrap() - 1;
+        let dense = counts.get("dense").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+        counts.insert("embedding".into(), serde_json::json!(emb));
+        counts.insert("dense".into(), serde_json::json!(dense));
+    });
+    let err = SubsFile::open(&affinity, false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("afinidad incoherente"), "{err}");
+    let status = verify_subs(&ukj, Some(&affinity), None).unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.status, "invalid");
+
+    // Hallazgo 2 de la auditoría: Rust aceptaba un rol que no corresponde al
+    // tensor mientras Python lo rechazaba.
+    let role = dir.path().join("role.subs");
+    extract_subs(&ukj, Some(&role), None, true).unwrap();
+    rewrite_subs_header(&role, |h| {
+        let entries = h["entries"].as_array_mut().unwrap();
+        for e in entries.iter_mut() {
+            if e["tensor"] == "token_embd.weight" {
+                e["role"] = serde_json::json!("output");
+                e["affinity"] = serde_json::json!("output");
+                break;
+            }
+        }
+        let roles = h["execution"]["roles"].as_object_mut().unwrap();
+        let emb = roles["embedding"].as_u64().unwrap() - 1;
+        let out = roles["output"].as_u64().unwrap() + 1;
+        roles.insert("embedding".into(), serde_json::json!(emb));
+        roles.insert("output".into(), serde_json::json!(out));
+        let affs = h["execution"]["affinities"].as_object_mut().unwrap();
+        let aemb = affs["embedding"].as_u64().unwrap() - 1;
+        let aout = affs["output"].as_u64().unwrap() + 1;
+        affs.insert("embedding".into(), serde_json::json!(aemb));
+        affs.insert("output".into(), serde_json::json!(aout));
+    });
+    let err = SubsFile::open(&role, false, false).unwrap_err().to_string();
+    assert!(err.contains("rol incoherente"), "{err}");
+    let status = verify_subs(&ukj, Some(&role), None).unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.status, "invalid");
+}
+
+#[test]
+fn subs_v2_load_order_coincide_con_el_de_referencia() {
+    let dir = tempdir().unwrap();
+    let ukj = fixture("tiny-olmoe-continue.ukj");
+    let subs = dir.path().join("subs.subs");
+    extract_subs(&ukj, Some(&subs), None, true).unwrap();
+    let sf = SubsFile::open(&subs, false, false).unwrap();
+
+    let golden = execution_map_golden();
+    assert_eq!(golden["model"], "tiny-olmoe-p8_p");
+    let expected: HashMap<(String, u32), u32> = golden["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                (
+                    e["tensor"].as_str().unwrap().to_string(),
+                    e["index"].as_u64().unwrap() as u32,
+                ),
+                e["load_order"].as_u64().unwrap() as u32,
+            )
+        })
+        .collect();
+    assert_eq!(expected.len(), sf.header.entries.len());
+    for e in &sf.header.entries {
+        let want = expected
+            .get(&(e.tensor.clone(), e.index))
+            .unwrap_or_else(|| {
+                panic!(
+                    "falta {} sub {} en el mapa de referencia",
+                    e.tensor, e.index
+                )
+            });
+        assert_eq!(
+            e.load_order, *want,
+            "load_order distinto en {} sub {} (Rust {} · referencia {})",
+            e.tensor, e.index, e.load_order, want
+        );
+    }
 }
 
 #[test]

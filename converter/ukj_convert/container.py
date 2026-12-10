@@ -261,54 +261,45 @@ def plan_subs_execution(
     precarga por capa y, dentro de cada capa, por fase de ejecución
     (atención → router → compartidos → expertos por experto).
     """
-    from .format import tensor_role
+    from .format import AFFINITY_BY_ROLE, tensor_role
 
     default = str(header["densities"].get("default") or "p1_p")
-    affinity_by_role = {
-        "expert": "experts",
-        "router": "router",
-        "shared": "shared",
-        "attention": "attention",
-        "embedding": "embedding",
-        "output": "output",
-        "norm": "norm",
-        "other": "dense",
-    }
-    order_by_role = {
+    affinity_by_role = AFFINITY_BY_ROLE
+    # Fase de ejecución dentro de una capa. Debe coincidir exactamente con
+    # `exec_phase` de Rust (`subs.rs`): el `load_order` que escribe cada lado
+    # tiene que ser idéntico para el mismo `.ukj`.
+    # 0 embedding · 1 normas de atención · 2 ffn_norm y pesos de atención ·
+    # 3 router · 4 compartidos/denso · 5 expertos · 7 output_norm · 8 salida
+    phase_by_role = {
         "embedding": 0,
         "norm": 1,
         "attention": 2,
         "router": 3,
         "shared": 4,
-        "expert": 5,
         "other": 4,
+        "expert": 5,
         "output": 8,
     }
-    phase_rank = {"attn_norm": 1, "attention": 2, "ffn_norm": 2, "router": 3,
-                  "shared": 4, "dense": 4, "expert": 5, "output_norm": 7,
-                  "output": 8}
 
     def layer_of(name: str) -> int:
         if name.startswith("blk."):
             try:
                 return int(name.split(".", 2)[1])
             except (IndexError, ValueError):
-                return 0
+                return 10**6
         return -1 if name == "token_embd.weight" else 10**6
 
     def phase_of(name: str, role: str) -> int:
         base = name.split(".c", 1)[0]
-        if base.endswith("attn_norm.weight"):
-            return phase_rank["attn_norm"]
-        if base.endswith("ffn_norm.weight"):
-            return phase_rank["ffn_norm"]
-        if name.startswith("blk.") and (
-            role in ("attention", "router", "shared", "expert", "other")
-        ):
-            return phase_rank.get(role, 4)
         if base.endswith("output_norm.weight"):
-            return phase_rank["output_norm"]
-        return phase_rank.get(role, 5)
+            return 7
+        if base.endswith("attn_norm.weight"):
+            return 1
+        if base.endswith("ffn_norm.weight"):
+            return 2
+        if base.endswith("_norm.weight"):
+            return 1
+        return phase_by_role.get(role, 4)
 
     # Orden lógico de ejecución por entrada.
     keyed: List[tuple[tuple[int, int, int, int], Dict[str, Any]]] = []

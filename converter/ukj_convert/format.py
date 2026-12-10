@@ -358,6 +358,20 @@ def tensor_role(name: str) -> str:
     return "other"
 
 
+# Afinidad de routing que consume cada rol. Es la única correspondencia
+# válida: espejo de `subs_affinity` en Rust (`format.rs`).
+AFFINITY_BY_ROLE = {
+    "expert": "experts",
+    "router": "router",
+    "shared": "shared",
+    "attention": "attention",
+    "embedding": "embedding",
+    "output": "output",
+    "norm": "norm",
+    "other": "dense",
+}
+
+
 def parse_density_map(spec: Optional[str]) -> Dict[str, str]:
     """`experts=p8_p,dense=p1_p` → {selector: código canónico}."""
     if not spec:

@@ -13,6 +13,7 @@ from .container import (
     plan_subs_execution,
 )
 from .format import (
+    AFFINITY_BY_ROLE,
     ALIGN,
     PREAMBLE,
     SUBS_MAGIC,
@@ -218,11 +219,21 @@ def _validate_execution(h: Dict[str, Any], ukj_header: Dict[str, Any]) -> Option
                 f"rol incoherente en {e.get('tensor')} sub {e.get('index')}: "
                 f"{role!r}"
             )
-        if e.get("affinity") not in (
+        affinity = e.get("affinity")
+        if affinity not in (
             "embedding", "norm", "attention", "router", "shared",
             "dense", "experts", "output",
         ):
-            return f"afinidad desconocida en {e.get('tensor')}: {e.get('affinity')!r}"
+            return f"afinidad desconocida en {e.get('tensor')}: {affinity!r}"
+        # La afinidad se deriva del rol: el par debe casar. Sin esta
+        # comprobación un mapa podía mover una copia de caja de routing
+        # manteniendo los recuentos y pasaba como válido.
+        esperada = AFFINITY_BY_ROLE.get(role)
+        if affinity != esperada:
+            return (
+                f"afinidad incoherente en {e.get('tensor')} sub {e.get('index')}: "
+                f"{affinity!r} (el rol {role!r} usa {esperada!r})"
+            )
         order = int(e.get("load_order", -1))
         if order < 0 or order >= len(entries) or order in seen_order:
             return f"orden de carga inválido en {e.get('tensor')} sub {e.get('index')}"

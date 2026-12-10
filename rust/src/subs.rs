@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::checkpoint::save_checkpoint;
 use crate::error::{Error, Result};
-use crate::format::{density_role, ALIGN, PREAMBLE_LEN, SUBS_MAGIC, SUBS_VERSION, TRAILER_LEN};
+use crate::format::{
+    density_role, subs_affinity, ALIGN, PREAMBLE_LEN, SUBS_MAGIC, SUBS_VERSION, TRAILER_LEN,
+};
 use crate::reader::{
     subs_path_for, SubsEntry, SubsExecution, SubsFile, SubsHeader, SubsSource, UkjFile,
 };
@@ -48,19 +50,6 @@ struct Planned {
     row_count: u64,
 }
 
-fn subs_affinity(role: &str) -> &'static str {
-    match role {
-        "expert" => "experts",
-        "router" => "router",
-        "shared" => "shared",
-        "attention" => "attention",
-        "embedding" => "embedding",
-        "output" => "output",
-        "norm" => "norm",
-        _ => "dense",
-    }
-}
-
 fn layer_of(name: &str) -> i64 {
     if let Some(rest) = name.strip_prefix("blk.") {
         if let Some((n, _)) = rest.split_once('.') {
@@ -76,6 +65,12 @@ fn layer_of(name: &str) -> i64 {
     }
 }
 
+/// Fase de ejecución dentro de una capa. Debe coincidir exactamente con
+/// `phase_of` del conversor (`container.py`): el `load_order` que escribe cada
+/// lado tiene que ser idéntico para el mismo `.ukj`.
+///
+/// 0 embedding · 1 normas de atención · 2 ffn_norm y pesos de atención ·
+/// 3 router · 4 compartidos/denso · 5 expertos · 7 output_norm · 8 salida
 fn exec_phase(name: &str, role: &str) -> i64 {
     let base = name.split(".c").next().unwrap_or(name);
     if base.ends_with("attn_norm.weight") {
@@ -97,6 +92,7 @@ fn exec_phase(name: &str, role: &str) -> i64 {
         "shared" | "other" => 4,
         "expert" => 5,
         "output" => 8,
+        "norm" => 1,
         _ => 4,
     }
 }

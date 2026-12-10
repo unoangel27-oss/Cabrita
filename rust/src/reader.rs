@@ -258,6 +258,35 @@ impl SubsFile {
                         e.role
                     )));
                 }
+                // El rol no se declara a mano: sale del nombre del tensor. Un
+                // mapa que lo cambie es tan inválido como uno con un rol
+                // inventado, y Python ya lo rechazaba.
+                let esperado = crate::format::density_role(&e.tensor);
+                if e.role != esperado {
+                    return Err(Error::new(format!(
+                        "{}: rol incoherente en {} sub {}: {:?} (se espera {:?})",
+                        path.display(),
+                        e.tensor,
+                        e.index,
+                        e.role,
+                        esperado
+                    )));
+                }
+                // La afinidad se deriva del rol: el par debe casar. Sin esta
+                // comprobación un mapa podía mover una copia de caja de routing
+                // manteniendo los recuentos y pasaba como válido.
+                let afinidad = crate::format::subs_affinity(&e.role);
+                if e.affinity != afinidad {
+                    return Err(Error::new(format!(
+                        "{}: afinidad incoherente en {} sub {}: {:?} (el rol {:?} usa {:?})",
+                        path.display(),
+                        e.tensor,
+                        e.index,
+                        e.affinity,
+                        e.role,
+                        afinidad
+                    )));
+                }
                 if !es_afinidad_valida(&e.affinity) {
                     return Err(Error::new(format!(
                         "{}: afinidad desconocida en {} sub {}: {:?}",
@@ -318,11 +347,31 @@ impl SubsFile {
                     path.display()
                 )));
             }
-            if header.ukj_header.is_none() {
+            let Some(embedded) = &header.ukj_header else {
                 return Err(Error::new(format!(
                     "{}: .subs v2 sin cabecera UKJ embebida",
                     path.display()
                 )));
+            };
+            // Cada entrada debe existir en el índice embebido: el mapa no puede
+            // inventar copias que el modelo no declara.
+            let declarados: std::collections::HashSet<&str> = embedded["tensors"]
+                .as_array()
+                .map(|ts| {
+                    ts.iter()
+                        .filter_map(|t| t["name"].as_str())
+                        .collect::<std::collections::HashSet<&str>>()
+                })
+                .unwrap_or_default();
+            for e in &header.entries {
+                if !declarados.contains(e.tensor.as_str()) {
+                    return Err(Error::new(format!(
+                        "{}: la entrada {} sub {} no está en el índice embebido",
+                        path.display(),
+                        e.tensor,
+                        e.index
+                    )));
+                }
             }
         }
         Ok(Self { container, header })

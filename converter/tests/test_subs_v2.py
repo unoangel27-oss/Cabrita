@@ -7,13 +7,20 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 
-from ukj_convert.container import iter_range, open_subs, open_ukj, plan_subs_payload
+from ukj_convert.container import (
+    iter_range,
+    open_subs,
+    open_ukj,
+    plan_subs_execution,
+    plan_subs_payload,
+)
 from ukj_convert.convert import convert_gguf
 from ukj_convert.format import PREAMBLE, SUBS_MAGIC, json_bytes
-from ukj_convert.subs import subs_path_for, verify_subs
+from ukj_convert.subs import extract_subs, subs_path_for, verify_subs
 
 from .fixture import write_tiny_gguf
 
@@ -194,3 +201,109 @@ class TestSubsV2Format(SubsV2Base):
             self.subs_path,
             subs_path_for(self.model_id, self.subs_dir),
         )
+
+
+class TestSubsV2MapParity(unittest.TestCase):
+    """El mapa de ejecución se valida y se genera igual en Rust y Python."""
+
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    fixture = os.path.join(repo, "rust", "tests", "fixtures", "tiny-olmoe-continue.ukj")
+    golden = os.path.join(repo, "rust", "tests", "fixtures", "tiny-execution-map.json")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ukj-subs-parity-")
+        self.ukj = self.fixture
+        self.subs = os.path.join(self.tmp, "subs.subs")
+        extract_subs(self.ukj, self.subs, force=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _mutate(self, fn) -> str:
+        subs = open_subs(self.subs, verify_payload=True)
+        header = subs.header
+        fn(header)
+        rewrite_subs(self.subs, header)
+        return verify_subs(self.ukj, self.subs)["message"]
+
+    def test_afinidad_tiene_que_casar_con_el_rol(self) -> None:
+        # Hallazgo 1 de la auditoría: mover la afinidad de una copia y cuadrar
+        # los recuentos del resumen pasaba como válido.
+        def mover(h: dict) -> None:
+            for e in h["entries"]:
+                if e["role"] == "embedding":
+                    e["affinity"] = "dense"
+                    break
+            counts = h["execution"]["affinities"]
+            counts["embedding"] -= 1
+            counts["dense"] = counts.get("dense", 0) + 1
+
+        message = self._mutate(mover)
+        self.assertIn("afinidad incoherente", message)
+        self.assertFalse(verify_subs(self.ukj, self.subs)["ok"])
+
+    def test_rol_tiene_que_coincidir_con_el_tensor(self) -> None:
+        # Hallazgo 2 de la auditoría: Rust lo aceptaba, Python ya lo rechazaba.
+        def cambiar(h: dict) -> None:
+            for e in h["entries"]:
+                if e["tensor"] == "token_embd.weight":
+                    e["role"] = "output"
+                    e["affinity"] = "output"
+                    break
+            roles = h["execution"]["roles"]
+            roles["embedding"] -= 1
+            roles["output"] = roles.get("output", 0) + 1
+            affs = h["execution"]["affinities"]
+            affs["embedding"] -= 1
+            affs["output"] = affs.get("output", 0) + 1
+
+        message = self._mutate(cambiar)
+        self.assertIn("rol incoherente", message)
+
+    def test_load_order_coincide_con_la_referencia_y_con_rust(self) -> None:
+        # Hallazgo 3 de la auditoría: ambos lados generaban órdenes distintos.
+        plan_entries, _, _ = plan_subs_execution(open_ukj(self.ukj).header)
+        with open(self.golden, encoding="utf-8") as f:
+            reference = json.load(f)
+        self.assertEqual(reference["model"], "tiny-olmoe-p8_p")
+        expected = {
+            (e["tensor"], e["index"]): e["load_order"] for e in reference["entries"]
+        }
+        got = {(e["tensor"], e["index"]): e["load_order"] for e in plan_entries}
+        self.assertEqual(got, expected, "load_order de Python distinto de la referencia")
+
+        binary = next(
+            (
+                p
+                for p in (
+                    os.path.join(self.repo, "rust", "target", "debug", "cabrita"),
+                    os.path.join(self.repo, "rust", "target", "release", "cabrita"),
+                )
+                if os.path.isfile(p)
+            ),
+            None,
+        )
+        if binary is None:
+            self.skipTest("no hay binario de cabrita para comparar con Rust")
+        out = os.path.join(self.tmp, "rust-subs")
+        subprocess.run(
+            [binary, "subs", "extract", self.ukj, "--subs-dir", out, "--force"],
+            check=True,
+            capture_output=True,
+        )
+        model_id = open_ukj(self.ukj).header["model"]["id"]
+        rust_subs = open_subs(subs_path_for(model_id, out), verify_payload=True)
+        rust_entries = rust_subs.header["entries"]
+        self.assertEqual(len(rust_entries), len(plan_entries))
+        by_key = {(e["tensor"], e["index"]): e for e in plan_entries}
+        for e in rust_entries:
+            py = by_key[(e["tensor"], e["index"])]
+            self.assertEqual(e["role"], py["role"])
+            self.assertEqual(e["affinity"], py["affinity"])
+            self.assertEqual(e["offset"], py["offset"])
+            self.assertEqual(e["nbytes"], py["nbytes"])
+            self.assertEqual(
+                e["load_order"],
+                py["load_order"],
+                f"load_order distinto en {e['tensor']} sub {e['index']}",
+            )

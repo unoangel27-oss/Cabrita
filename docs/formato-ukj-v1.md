@@ -240,6 +240,54 @@ A **tic** is an expert activation on a layer. The engine keeps a 1 second slidin
 - `cabrita tics --demo` simulates normal → anomalous → offload without loading the model.
 - Thresholds are calibratable; 2/s and 20/s are the default, not a format constant.
 
+### Architecture tics and RAM budget (F5.4)
+
+The same tic engine can steer execution without touching stored weights. The
+state (`TicState`: `cap_experts`, `frozen[]`, `layer_groups{groups, off[]}`)
+lives only in memory; the `.ukj` and `.subs` bytes are unchanged.
+
+| Tic | New term | Effect | Reversible |
+|---|---|---|---|
+| `cap-experts { per_layer }` | **expert cap** | Truncates the effective top-k per layer to `min(top_k, cap)` in all four MoE paths (OLMoE/gpt-oss sequential and batched); fewer experts are read and activated. | Yes: `revert_tic` restores the original top-k. |
+| `freeze-subtree { subtree }` | **frozen subtree** | Resolves a `densities.subtrees` id (F5.2) or role/affinity selector (`experts`, `dense`, `attention`, `router`, `shared`, `embedding`, `output`, `norm`, `other`) and pins its pages with `MADV_WILLNEED`; frozen experts are excluded from LRU eviction and `MADV_DONTNEED` offload. | Yes: `revert_tic`/`revert_tics`; output is bit-identical. |
+| `layer-group { groups, group, on }` | **layer group** | Splits layers into `groups` contiguous groups (`0..G-1`). An off group skips its layers in `forward_token`/`prefill_batch` and releases their pages with `MADV_DONTNEED`. | Yes: turning it on or reverting restores bit-identical output. |
+
+The **tic budget plan** (`TicBudget`, same decimal units as F4.1: `MB = 1e6 B`,
+`1 GB = 1000 MB`) extends F4.1:
+
+```
+resident = expert_cache + frozen_extra + kv + activations + 64 MB
+frozen_extra = max(0, frozen_expert_bytes - expert_cache_bytes) + frozen_other_bytes
+working_bytes = tensors of active layers + tensors without a layer
+fits = resident <= ram_budget
+```
+
+A tic that does not fit is rejected with exit code 3 and the F4.1 style:
+`no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol
+'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado
+2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)`. The effective
+architecture manifest (`arch::breakdown_controlled`) applies the cap and skips
+off layers, so a manifest that exceeds `--ram-budget` after tics is also
+rejected. A group cannot be switched off if it contains a frozen subtree, and a
+subtree cannot be frozen inside an off group.
+
+Validation with `.subs` v2 (F5.3): when the model is opened from a `.subs` v2,
+`execution_map` keeps its entries. Freezing a subtree checks that each entry
+of its roles has the affinity required by `subs_affinity(role)`, that its
+density matches the declared subtree density (F5.2), and that the map's bytes
+equal the tensor bytes. Unknown/overlapping subtrees and inconsistent maps are
+rejected with explicit messages.
+
+CLI flags (common to `chat`, `tics` and `bench`): `--tics-cap-experts N`,
+`--tics-freeze SUBTREE` (repeatable/comma-separated), `--tics-layer-groups G`,
+`--tics-disable-group K`. `cabrita tics --model … --verify-reversal --json`
+runs apply → forward → revert → forward and reports `reversal.reversible`.
+JSON output adds `tic_state`, `tic_reports` and `tic_budget`; control events go
+to `.ops.jsonl` as `operator: "tic-control"`. Measurements, test coverage and
+the full rationale are in
+[`fase5-tics-control-arquitectura-presupuesto.md`](fase5-tics-control-arquitectura-presupuesto.md)
+and [`../benchmarks/results/tics_control.json`](../benchmarks/results/tics_control.json).
+
 ### Audit log
 
 Each transition writes a JSON line to `<model>.ops.jsonl` (by default, next to the `.ukj`; `--log-file` changes it):
@@ -487,6 +535,18 @@ cargo build --release
   --tics-normal 2 --tics-anomalous 20 --log
 ./target/release/cabrita inspect ../out/olmoe-q2_k-p1_p.ukj --log
 
+# architecture tics (F5.4): cap experts, freeze subtree, switch layer groups
+./target/release/cabrita chat ../out/olmoe-q2_k-p8_p.ukj --prompt hi \
+  --tics-cap-experts 1 --expert-cache-mb 0 --no-stream --json
+./target/release/cabrita chat ../out/olmoe-q2_k-p8_p.ukj --prompt hi \
+  --tics-layer-groups 2 --tics-disable-group 0 --expert-cache-mb 0 --no-stream
+./target/release/cabrita chat ../out/tiny-olmoe-subtrees.ukj --prompt hi \
+  --tics-freeze experts --json
+./target/release/cabrita tics --model ../out/olmoe-q2_k-p8_p.ukj \
+  --tics-cap-experts 1 --tics-freeze output --verify-reversal --json
+./target/release/cabrita chat ../out/olmoe-q2_k-p8_p.ukj --no-verify-payload \
+  --ram-budget 512 --expert-cache-mb 256 --tics-freeze expert --prompt hi
+
 # world taxonomy: backup, restore with rollback and light retraining
 ./target/release/cabrita world backup --worlds ../worlds/olmoe.json
 ./target/release/cabrita world restore --worlds ../worlds/olmoe.json \
@@ -728,6 +788,32 @@ and the API.
 | RSS CPU vs Vulkan | 2.12 GB · 2.47 GB |
 
 Vulkan does not accelerate this OLMoE on Renoir: the bottleneck is the bandwidth and the initial weight upload. The phase value is that the GPU path exists, gives the same result and is ready for hardware with more memory.
+
+### Architecture tics under a RAM budget (F5.4)
+
+Measured with `out/olmoe-q2_k-p8_p.ukj` (2,562,329,332 B file, 16 layers, 64
+experts, top-k 8, q2_k/p8_p), Ryzen 7 5825U, 13.5 GB RAM, NVMe, release build,
+`cabrita chat` from `/tmp` (no `worlds/olmoe.json`, full model, no router
+mask), 3 repetitions, `--drop-page-cache`, `--no-verify-payload --ctx 512
+--expert-cache-mb 0 --prompt hi --max-tokens 2 --temperature 0 --seed 42
+--no-stream --json`; medians (decimal MB = 1e6 B):
+
+| Case | Peak RSS | Δ RSS | Prefill | Decode |
+|---|---:|---:|---:|---:|
+| No tics | 1377.34 MB | — | 6763.47 ms | 990.87 ms |
+| `--tics-cap-experts 1` | 567.64 MB | −809.70 MB (−58.8 %) | 2539.86 ms | 422.25 ms |
+| `--tics-layer-groups 2 --tics-disable-group 0` | 722.15 MB | −655.19 MB (−47.6 %) | 3767.73 ms | 604.71 ms |
+| `--tics-freeze attention` | 1377.37 MB | +0.04 MB (0.0 %) | 6578.65 ms | 930.97 ms |
+
+The cap and the off layer group save memory/time because they execute fewer
+weights; their outputs change while active and become bit-identical to the
+baseline after reverting. Freezing `attention` keeps output identical and does
+not save RAM by itself (it pins and reserves pages). Rejection under
+`--ram-budget 512 --expert-cache-mb 256 --tics-freeze expert` exits 3 with
+`no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol
+'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado
+2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)`. Raw runs:
+[`../benchmarks/results/tics_control.json`](../benchmarks/results/tics_control.json).
 
 ## 8. Interoperability and tests
 

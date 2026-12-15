@@ -120,9 +120,10 @@ Lectura honesta: el prefill desde el `.subs` es un 0,9 % más rápido, dentro de
 la dispersión entre repeticiones (±3 %); el layout solo no mueve la aguja a esta
 escala. El prefetch de todo el conjunto de expertos cuesta un 3,8 % más, así que
 queda apagado (`CABRITA_SUBS_PREFETCH=1` lo enciende). La carga es 18 ms más
-lenta; la causa más probable es la cabecera embebida: 1.678.964 B de JSON en
-el `.subs` frente a 1.259.718 B en el `.ukj` (+419 kB, medido leyendo los
-preámbulos de `out/olmoe-q2_k-p8_p.ukj` y de su `.subs`), aunque esa
+lenta; la causa más probable es la cabecera embebida: 1.767.464 B en el
+`.subs` frente a 1.348.220 B en el `.ukj` (diferencia de 419.244 B, leído del
+campo de longitud del preámbulo de `out/olmoe-q2_k-p8_p.ukj` y de un `.subs`
+regenerado con `cabrita subs extract`), aunque esa
 atribución no está medida por separado.
 
 Lo que sí es determinista y antes no existía: el modelo corre con el `.subs`

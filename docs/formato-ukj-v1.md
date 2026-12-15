@@ -395,9 +395,10 @@ Prefill from the `.subs` is 0.9 % faster than from the `.ukj`, which is inside
 the run-to-run spread (±3 %): the honest reading is that the layout alone does
 not move the needle at this scale. Prefetching the whole expert set costs
 +3.8 % prefill, so it stays off. Loading is 18 ms slower, most likely because the v2 header embeds the full
-UKJ header: 1,678,964 B of JSON in the `.subs` against 1,259,718 B in the
-`.ukj` (+419 kB, read from the preambles of `out/olmoe-q2_k-p8_p.ukj` and its
-`.subs`); that attribution is not measured separately. What the map does
+UKJ header: 1,767,464 B in the `.subs` against 1,348,220 B in the
+`.ukj` (+419,244 B, read from the header-length field of the preamble of
+`out/olmoe-q2_k-p8_p.ukj` and of a `.subs` regenerated with
+`cabrita subs extract`); that attribution is not measured separately. What the map does
 buy is deterministic and was not possible before: the model runs from the
 `.subs` alone, with no `.ukj` present (it still hashes the whole file and
 walks the entry list on open, exactly like the `.ukj` path).

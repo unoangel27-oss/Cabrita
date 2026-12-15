@@ -58,7 +58,12 @@ working_cached / working_streamed = reparto del conjunto de trabajo del archivo
 
 - Si un tic no cabe: salida con código 3 y mensaje del mismo estilo que
   `--ram-budget` de F5.1:
-  `no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado 2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)`.
+  `no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado 2076 MB + KV 134 MB + activaciones 36 MB + base 64 MB)`.
+- El desglose en MB usa redondeo por mayor resto: la suma de los componentes
+  mostrados coincide exactamente con el total redondeado. Así 256 + 2076 + 134
+  + 36 + 64 = 2566 MB, sin que el redondeo de cada parte contradiga el total.
+  Los bytes exactos siguen siendo los del plan (`2565996800 B` en este caso);
+  el redondeo afecta solo a la presentación.
 - Si el manifiesto efectivo con tics (cap y/o grupos apagados) supera el techo
   de bytes activos por token, se rechaza con `arch::budget_error_effective`
   (GB decimales y desglose atención/expertos/salida/resto).
@@ -94,7 +99,11 @@ cabrita tics --model out/olmoe-q2_k-p8_p.ukj --ram-budget 512 \
 - `--tics-freeze` y `--tics-disable-group` son repetibles o separados por comas.
 - `--tics-disable-group` exige `--tics-layer-groups`; el índice debe ser `< G`.
 - `cabrita tics --model … --verify-reversal --json` incluye `reversal` con
-  `baseline`, `with_tics`, `reverted` y `reversible`.
+  `baseline`, `with_tics`, `reverted`, `reversible` y `tic_changed_output`.
+  `reversible` significa que `reverted == baseline` (revertir restaura el
+  baseline), no que el tic no haya cambiado nada: un cap o un grupo apagado
+  pueden cambiar la salida mientras están activos y seguir siendo reversibles.
+  `tic_changed_output` informa aparte de si `with_tics != baseline`.
 - La salida JSON de `chat`/`tics`/`bench` añade `tic_state`, `tic_reports` y
   `tic_budget` (sin cambiar los campos existentes).
 - Los eventos de control se escriben en el log JSONL `.ops.jsonl`
@@ -146,8 +155,11 @@ idéntica (`Hello`). Datos crudos, comandos y rechazo de presupuesto en
     entre grupo apagado y congelado; tras revertir, logits idénticos al `.ukj`.
   - `cli_tics_presupuesto_rechaza_lo_que_no_cabe_y_demuestra_reversibilidad`:
     salida 3 y mensaje decimal `no cabe en --ram-budget 1 MB…`; ejecución con
-    `--verify-reversal` donde baseline = con tics = revertido; estado JSON y
-    `tic_budget`; eventos `tic-control` en el log JSONL; `.ukj` intacto.
+    `--verify-reversal` donde baseline = con tics = revertido y
+    `tic_changed_output: false`; un segundo test CLI con top-k 2 y cap=1
+    comprueba el caso en que la salida sí cambia: `reversible: true`,
+    `tic_changed_output: true` y `reverted == baseline`; estado JSON,
+    `tic_budget`, eventos `tic-control` en el log JSONL y `.ukj` intacto.
   - Tests unitarios en `arch.rs` y `budget.rs`: desglose efectivo con cap y
     grupos apagados, `tic_plan` reservando congelados dentro de la caché,
     mensajes de rechazo y `working` excedido.

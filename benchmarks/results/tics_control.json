@@ -452,7 +452,7 @@
   "budget_rejection": {
     "command": "(cd /tmp && /home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita chat /home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj --no-memory --no-verify-payload --ram-budget 512 --expert-cache-mb 256 --tics-freeze expert --prompt hi --max-tokens 1 --ctx 512 --no-stream)",
     "exit_code": 3,
-    "stderr": "error: no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado 2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)"
+    "stderr": "error: no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado 2076 MB + KV 134 MB + activaciones 36 MB + base 64 MB)"
   },
   "verify": {
     "tiny": {

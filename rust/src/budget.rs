@@ -310,18 +310,44 @@ pub fn tic_plan(
     }
 }
 
+/// Reparte los bytes del plan en MB enteros con redondeo por mayor resto.
+/// La suma de las partes coincide siempre con `ceil(total / MB)`, de modo que
+/// el desglose que se muestra no se contradice con el total.
+fn mb_parts(bytes: [u64; 5]) -> [u64; 5] {
+    let total_mb = bytes.iter().sum::<u64>().div_ceil(MB);
+    let mut parts = bytes.map(|b| b / MB);
+    let mut remaining = total_mb.saturating_sub(parts.iter().sum());
+    while remaining > 0 {
+        let mut chosen: Option<usize> = None;
+        let mut best_rem = 0u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            let rem = b % MB;
+            if rem > best_rem && parts[i] < b.div_ceil(MB) {
+                best_rem = rem;
+                chosen = Some(i);
+            }
+        }
+        let Some(i) = chosen else { break };
+        parts[i] += 1;
+        remaining -= 1;
+    }
+    parts
+}
+
 /// Rechazo de un tic que no cabe como residente, con el mismo estilo que
 /// `budget::enforce` (MB decimales y desglose aditivo).
 pub fn tic_budget_error(what: &str, ram_budget_mb: usize, plan: &TicBudget) -> Error {
+    let [cache, frozen, kv, act, base] = mb_parts([
+        plan.expert_cache_bytes,
+        plan.frozen_extra_bytes,
+        plan.kv_bytes,
+        plan.activation_bytes,
+        plan.base_bytes,
+    ]);
     Error::new(format!(
-        "no cabe en --ram-budget {ram_budget_mb} MB: faltan {} MB para el tic {what} (residente planificado {} MB = caché de expertos {} MB + congelado {} MB + KV {} MB + activaciones {} MB + base {} MB)",
+        "no cabe en --ram-budget {ram_budget_mb} MB: faltan {} MB para el tic {what} (residente planificado {} MB = caché de expertos {cache} MB + congelado {frozen} MB + KV {kv} MB + activaciones {act} MB + base {base} MB)",
         plan.shortfall_bytes.div_ceil(MB),
         plan.resident_bytes.div_ceil(MB),
-        plan.expert_cache_bytes / MB,
-        plan.frozen_extra_bytes.div_ceil(MB),
-        plan.kv_bytes.div_ceil(MB),
-        plan.activation_bytes.div_ceil(MB),
-        plan.base_bytes / MB,
     ))
 }
 
@@ -621,5 +647,43 @@ mod tests {
         let err = tic_working_error("encender grupo de capas 0/2", 1024, &w).to_string();
         assert!(err.contains("no cabe en --ram-budget 1024 MB"), "{err}");
         assert!(err.contains("pesos activos"), "{err}");
+    }
+
+    #[test]
+    fn tic_budget_breakdown_rounds_to_the_same_total() {
+        // Valores reales de `out/olmoe-q2_k-p8_p.ukj` con
+        // `--ram-budget 512 --expert-cache-mb 256 --tics-freeze expert`.
+        let parts = mb_parts([
+            256_000_000,
+            2_076_033_024,
+            134_217_728,
+            35_746_048,
+            64_000_000,
+        ]);
+        assert_eq!(parts, [256, 2076, 134, 36, 64]);
+        assert_eq!(parts.iter().sum::<u64>(), 2566);
+        let plan = TicBudget {
+            ram_budget_bytes: 512 * MB,
+            resident_bytes: 2_565_996_800,
+            expert_cache_bytes: 256_000_000,
+            frozen_expert_bytes: 2_332_033_024,
+            frozen_other_bytes: 0,
+            frozen_extra_bytes: 2_076_033_024,
+            kv_bytes: 134_217_728,
+            activation_bytes: 35_746_048,
+            base_bytes: 64_000_000,
+            working_bytes: 0,
+            page_cache_allowance: 0,
+            working_cached_bytes: 0,
+            working_streamed_bytes: 0,
+            fits: false,
+            shortfall_bytes: 2_053_996_800,
+            thrash_bytes: 0,
+        };
+        let err = tic_budget_error("congelar subárbol 'expert'", 512, &plan).to_string();
+        assert!(
+            err.contains("residente planificado 2566 MB = caché de expertos 256 MB + congelado 2076 MB + KV 134 MB + activaciones 36 MB + base 64 MB"),
+            "{err}"
+        );
     }
 }

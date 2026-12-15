@@ -2235,6 +2235,7 @@ fn cli_tics_presupuesto_rechaza_lo_que_no_cabe_y_demuestra_reversibilidad() {
         .any(|f| f["name"] == "output"));
     let rev = &value["reversal"];
     assert_eq!(rev["reversible"], true, "{rev}");
+    assert_eq!(rev["tic_changed_output"], false, "{rev}");
     assert_eq!(rev["baseline"], rev["with_tics"]);
     assert_eq!(rev["baseline"], rev["reverted"]);
     assert!(value["tic_budget"]["ram_budget_bytes"] == 512_000_000);
@@ -2298,5 +2299,93 @@ fn cli_tics_presupuesto_rechaza_lo_que_no_cabe_y_demuestra_reversibilidad() {
         before,
         Sha256::digest(fs::read(&path).unwrap()),
         "los tics de CLI no escriben el .ukj"
+    );
+}
+
+/// Copia el fixture con top_k=2 y amplifica ×100 la salida de atención y las
+/// proyecciones de los expertos. Así una capa apagada o un cap de expertos
+/// cambia de verdad el token elegido (el tiny original es demasiado plano),
+/// que es lo que necesita el test de reversibilidad con salida distinta.
+fn fixture_with_sensitive_moe(dir: &Path, name: &str) -> PathBuf {
+    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let header_start = 88;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[header_start..header_start + header_len]).unwrap();
+    let mut payload = bytes[header_start + header_len..bytes.len() - 32].to_vec();
+    header["model"]["metadata"]["olmoe.expert_used_count"] = serde_json::json!(2);
+    let tensors = header["tensors"].as_array().unwrap().clone();
+    for tensor in tensors {
+        let name = tensor["name"].as_str().unwrap();
+        if !matches!(
+            name,
+            "blk.0.attn_output.weight"
+                | "blk.0.ffn_down_exps.weight"
+                | "blk.0.ffn_gate_exps.weight"
+                | "blk.0.ffn_up_exps.weight"
+        ) {
+            continue;
+        }
+        let off = tensor["offset"].as_u64().unwrap() as usize;
+        let nbytes = tensor["nbytes"].as_u64().unwrap() as usize;
+        for chunk in payload[off..off + nbytes].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap()) * 100.0;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let path = dir.join(name);
+    write_ukj_file(&path, header, &payload);
+    path
+}
+
+/// H1 de la auditoría F5.4: `--verify-reversal` debe declarar reversible
+/// cuando revertir restaura el baseline, aunque el tic haya cambiado la salida
+/// mientras estaba activo. Con top_k=2 y cap=1 la salida cambia de verdad.
+#[test]
+fn cli_verify_reversal_es_cierto_aunque_el_tic_cambie_la_salida() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_sensitive_moe(dir.path(), "tiny-top2-reversal.ukj");
+    let before = Sha256::digest(fs::read(&path).unwrap());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "tics",
+            "--model",
+            path.to_str().unwrap(),
+            "--ctx",
+            "64",
+            "--expert-cache-mb",
+            "1",
+            "--tics-cap-experts",
+            "1",
+            "--verify-reversal",
+            "--prompt",
+            "hello",
+            "--max-tokens",
+            "4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rev = &value["reversal"];
+    assert_eq!(rev["reversible"], true, "{rev}");
+    assert_eq!(rev["tic_changed_output"], true, "{rev}");
+    assert_ne!(rev["baseline"], rev["with_tics"], "{rev}");
+    assert_eq!(rev["baseline"], rev["reverted"], "{rev}");
+    assert_eq!(
+        rev["state_after_revert"]["cap_experts"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        before,
+        Sha256::digest(fs::read(&path).unwrap()),
+        "el .ukj no se escribe"
     );
 }

@@ -2379,17 +2379,16 @@ fn cmd_tics(args: TicsArgs) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let equal = *base_text == response && base_text == &reverted;
+            let reversible = *base_text == reverted;
+            let tic_changed_output = *base_text != response;
             reversal = Some(serde_json::json!({
                 "baseline": base_text,
                 "with_tics": &response,
                 "reverted": reverted,
-                "reversible": equal,
+                "reversible": reversible,
+                "tic_changed_output": tic_changed_output,
                 "state_after_revert": session.model.tic_state(),
             }));
-            if !equal && args.json {
-                // Se informa igual; el test duro de reversibilidad es Rust.
-            }
         }
         let tracker = session.model.take_tics();
         let transitions = tracker.map(|t| t.into_transitions()).unwrap_or_default();
@@ -2440,10 +2439,12 @@ fn cmd_tics(args: TicsArgs) -> ExitCode {
             if let Some(r) = &reversal {
                 println!(
                     "reversibilidad: {}",
-                    if r["reversible"].as_bool().unwrap_or(false) {
-                        "OK (idéntica sin tics)"
-                    } else {
+                    if !r["reversible"].as_bool().unwrap_or(false) {
                         "FALLA"
+                    } else if r["tic_changed_output"].as_bool().unwrap_or(false) {
+                        "OK (revierte al baseline; con tics cambió la salida)"
+                    } else {
+                        "OK (idéntica sin tics)"
                     }
                 );
             }

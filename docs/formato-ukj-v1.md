@@ -265,7 +265,10 @@ fits = resident <= ram_budget
 A tic that does not fit is rejected with exit code 3 and the F4.1 style:
 `no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol
 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado
-2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)`. The effective
+2076 MB + KV 134 MB + activaciones 36 MB + base 64 MB)`. The MB breakdown uses
+largest-remainder rounding, so the shown components add up to the rounded total
+(256 + 2076 + 134 + 36 + 64 = 2566 MB); the exact bytes remain those of the
+plan. The effective
 architecture manifest (`arch::breakdown_controlled`) applies the cap and skips
 off layers, so a manifest that exceeds `--ram-budget` after tics is also
 rejected. A group cannot be switched off if it contains a frozen subtree, and a
@@ -281,7 +284,9 @@ rejected with explicit messages.
 CLI flags (common to `chat`, `tics` and `bench`): `--tics-cap-experts N`,
 `--tics-freeze SUBTREE` (repeatable/comma-separated), `--tics-layer-groups G`,
 `--tics-disable-group K`. `cabrita tics --model … --verify-reversal --json`
-runs apply → forward → revert → forward and reports `reversal.reversible`.
+runs apply → forward → revert → forward and reports `reversal.reversible`
+(true when `reverted == baseline`) plus `reversal.tic_changed_output` (whether
+the tic changed the output while active, independently of reversibility).
 JSON output adds `tic_state`, `tic_reports` and `tic_budget`; control events go
 to `.ops.jsonl` as `operator: "tic-control"`. Measurements, test coverage and
 the full rationale are in
@@ -812,7 +817,8 @@ not save RAM by itself (it pins and reserves pages). Rejection under
 `--ram-budget 512 --expert-cache-mb 256 --tics-freeze expert` exits 3 with
 `no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol
 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado
-2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)`. Raw runs:
+2076 MB + KV 134 MB + activaciones 36 MB + base 64 MB)`; the MB breakdown adds
+up to the rounded total (largest-remainder rounding). Raw runs:
 [`../benchmarks/results/tics_control.json`](../benchmarks/results/tics_control.json).
 
 ## 8. Interoperability and tests

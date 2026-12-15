@@ -245,6 +245,99 @@ pub fn enforce(
     Ok(plan)
 }
 
+/// Plan de presupuesto con controles F5.4 (tics de arquitectura). Mantiene
+/// las unidades decimales de F4.1 (`MB = 1_000_000`). Los expertos congelados
+/// se reservan dentro de la caché de expertos; el resto de lo congelado se
+/// suma como residente fijo. `working_bytes` es lo que sigue haciendo falta
+/// del archivo con las capas encendidas.
+#[derive(Debug, Clone, Serialize)]
+pub struct TicBudget {
+    pub ram_budget_bytes: u64,
+    pub resident_bytes: u64,
+    pub expert_cache_bytes: u64,
+    pub frozen_expert_bytes: u64,
+    pub frozen_other_bytes: u64,
+    /// Exceso de expertos congelados sobre la caché, más lo congelado no experto.
+    pub frozen_extra_bytes: u64,
+    pub kv_bytes: u64,
+    pub activation_bytes: u64,
+    pub base_bytes: u64,
+    pub working_bytes: u64,
+    pub page_cache_allowance: u64,
+    pub working_cached_bytes: u64,
+    pub working_streamed_bytes: u64,
+    pub fits: bool,
+    pub shortfall_bytes: u64,
+    pub thrash_bytes: u64,
+}
+
+/// Calcula el plan de un estado de controles. Con `ram_budget_mb == 0` no hay
+/// techo: `fits = true` y todo el conjunto de trabajo cuenta como cacheado.
+pub fn tic_plan(
+    cfg: &OlmoeConfig,
+    ctx: usize,
+    expert_cache_mb: usize,
+    ram_budget_mb: usize,
+    frozen_expert_bytes: u64,
+    frozen_other_bytes: u64,
+    working_bytes: u64,
+) -> TicBudget {
+    let expert_cache = expert_cache_mb as u64 * MB;
+    let frozen_extra = frozen_expert_bytes.saturating_sub(expert_cache) + frozen_other_bytes;
+    let kv = kv_bytes(cfg, ctx);
+    let activation = activation_bytes(cfg, ctx);
+    let resident = expert_cache + frozen_extra + kv + activation + BASE_OVERHEAD;
+    let budget = ram_budget_mb as u64 * MB;
+    let (fits, allowance, cached, streamed, shortfall) =
+        split_budget(budget, resident, working_bytes);
+    TicBudget {
+        ram_budget_bytes: budget,
+        resident_bytes: resident,
+        expert_cache_bytes: expert_cache,
+        frozen_expert_bytes,
+        frozen_other_bytes,
+        frozen_extra_bytes: frozen_extra,
+        kv_bytes: kv,
+        activation_bytes: activation,
+        base_bytes: BASE_OVERHEAD,
+        working_bytes,
+        page_cache_allowance: allowance,
+        working_cached_bytes: cached,
+        working_streamed_bytes: streamed,
+        fits,
+        shortfall_bytes: shortfall,
+        thrash_bytes: streamed,
+    }
+}
+
+/// Rechazo de un tic que no cabe como residente, con el mismo estilo que
+/// `budget::enforce` (MB decimales y desglose aditivo).
+pub fn tic_budget_error(what: &str, ram_budget_mb: usize, plan: &TicBudget) -> Error {
+    Error::new(format!(
+        "no cabe en --ram-budget {ram_budget_mb} MB: faltan {} MB para el tic {what} (residente planificado {} MB = caché de expertos {} MB + congelado {} MB + KV {} MB + activaciones {} MB + base {} MB)",
+        plan.shortfall_bytes.div_ceil(MB),
+        plan.resident_bytes.div_ceil(MB),
+        plan.expert_cache_bytes / MB,
+        plan.frozen_extra_bytes.div_ceil(MB),
+        plan.kv_bytes.div_ceil(MB),
+        plan.activation_bytes.div_ceil(MB),
+        plan.base_bytes / MB,
+    ))
+}
+
+/// Rechazo cuando encender un grupo de capas deja el conjunto de trabajo por
+/// encima de la page cache que permite el techo.
+pub fn tic_working_error(what: &str, ram_budget_mb: usize, plan: &TicBudget) -> Error {
+    let allowance = plan.page_cache_allowance;
+    let shortfall = plan.working_bytes.saturating_sub(allowance);
+    Error::new(format!(
+        "no cabe en --ram-budget {ram_budget_mb} MB: el tic {what} deja {} MB de pesos activos y solo caben {} MB en page cache (faltan {} MB)",
+        plan.working_bytes.div_ceil(MB),
+        allowance.div_ceil(MB),
+        shortfall.div_ceil(MB),
+    ))
+}
+
 /// Aviso legible cuando la configuración cabe pero parte del archivo no entra
 /// en page cache y tendrá que leerse de disco en cada pasada.
 pub fn thrash_note(plan: &BudgetPlan) -> Option<String> {
@@ -475,5 +568,58 @@ mod tests {
             ..fits_all
         };
         assert!(thrash_note(&partial).is_some());
+    }
+
+    #[test]
+    fn tic_plan_reserves_frozen_experts_inside_cache() {
+        let cfg = OlmoeConfig {
+            hidden: 32,
+            layers: 2,
+            heads: 4,
+            kv_heads: 4,
+            head_dim: 8,
+            intermediate: 64,
+            experts: 8,
+            top_k: 2,
+            vocab: 128,
+            eps: 1e-5,
+            rope_theta: 10000.0,
+            context: 64,
+            rope_scaling_type: String::new(),
+            rope_scaling_factor: 1.0,
+            rope_scaling_original_context: 64,
+            inv_freq: Vec::new(),
+        };
+        // Congelar 1000 MB de expertos con 500 MB de caché exige 500 MB extra.
+        let p = tic_plan(&cfg, 64, 500, 2048, 1000 * MB, 10 * MB, 4000 * MB);
+        assert_eq!(p.frozen_extra_bytes, 510 * MB);
+        assert_eq!(
+            p.resident_bytes,
+            p.expert_cache_bytes
+                + p.frozen_extra_bytes
+                + p.kv_bytes
+                + p.activation_bytes
+                + p.base_bytes
+        );
+        assert!(p.fits);
+        // Con 1000 MB de caché, los expertos congelados caben dentro.
+        let q = tic_plan(&cfg, 64, 1000, 2048, 1000 * MB, 10 * MB, 4000 * MB);
+        assert_eq!(q.frozen_extra_bytes, 10 * MB);
+
+        // Un congelado enorme no cabe y el error usa MB decimales.
+        let r = tic_plan(&cfg, 64, 0, 512, 600 * MB, 0, 100);
+        assert!(!r.fits);
+        let err = tic_budget_error("congelar subárbol 'experts'", 512, &r).to_string();
+        assert!(err.contains("no cabe en --ram-budget 512 MB"), "{err}");
+        assert!(err.contains("congelar subárbol 'experts'"), "{err}");
+        assert!(err.contains("caché de expertos 0 MB"), "{err}");
+        assert!(err.contains("congelado 600 MB"), "{err}");
+
+        // Encender un grupo que no cabe en page cache da el error de conjunto de trabajo.
+        let w = tic_plan(&cfg, 64, 256, 1024, 0, 0, 2000 * MB);
+        assert!(w.fits);
+        let err = tic_working_error("encender grupo de capas 0/2", 1024, &w).to_string();
+        assert!(err.contains("no cabe en --ram-budget 1024 MB"), "{err}");
+        assert!(err.contains("pesos activos"), "{err}");
     }
 }

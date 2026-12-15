@@ -84,6 +84,30 @@ fn q(map: &BTreeMap<String, String>, key: &str) -> String {
 
 /// Calcula el reparto de bytes activos por token desde el manifiesto.
 pub fn breakdown(m: &Architecture) -> Result<Breakdown> {
+    breakdown_with(m, None, |_| false)
+}
+
+/// Desglose efectivo con controles F5.4: `cap_experts` limita el top-k de
+/// cada capa con expertos y `off_groups` apaga grupos contiguos de capas
+/// (`(grupos, grupos_apagados)`), que dejan de leerse por completo.
+pub fn breakdown_controlled(
+    m: &Architecture,
+    cap_experts: Option<usize>,
+    off_groups: Option<(usize, &[usize])>,
+) -> Result<Breakdown> {
+    breakdown_with(m, cap_experts, |i| match off_groups {
+        Some((groups, off)) if groups > 0 => {
+            off.contains(&crate::operators::layer_group_of(i, m.layers, groups))
+        }
+        _ => false,
+    })
+}
+
+fn breakdown_with<F: Fn(usize) -> bool>(
+    m: &Architecture,
+    cap_experts: Option<usize>,
+    layer_off: F,
+) -> Result<Breakdown> {
     if m.layers == 0 {
         return Err(Error::new("el manifiesto declara 0 capas"));
     }
@@ -103,7 +127,10 @@ pub fn breakdown(m: &Architecture) -> Result<Breakdown> {
     let h = m.hidden as u128;
     let q_dim = (m.heads * m.head_dim) as u128;
     let kv_dim = (m.kv_heads.max(1) * m.head_dim) as u128;
-    for layer in &m.layer {
+    for (i, layer) in m.layer.iter().enumerate() {
+        if layer_off(i) {
+            continue;
+        }
         let w = layer.width as u128;
         let inter = layer.intermediate as u128;
         let expert_inter = if layer.expert_intermediate == 0 {
@@ -111,7 +138,10 @@ pub fn breakdown(m: &Architecture) -> Result<Breakdown> {
         } else {
             layer.expert_intermediate as u128
         };
-        let top_k = layer.top_k.max(1) as u128;
+        let base_top_k = layer.top_k.max(1) as usize;
+        let top_k = cap_experts
+            .map(|c| base_top_k.min(c.max(1)))
+            .unwrap_or(base_top_k) as u128;
         // Proyecciones de atención: q, k, v y salida.
         b.attention += bytes_of(&q(&layer.quant, "attn_q"), w * q_dim)?;
         b.attention += bytes_of(&q(&layer.quant, "attn_k"), w * kv_dim)?;
@@ -249,6 +279,36 @@ pub fn budget_error(m: &Architecture, budget_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// Error de presupuesto con controles F5.4: mismo estilo y unidades que
+/// `budget_error`, pero sobre el desglose efectivo que dejan los tics.
+pub fn budget_error_effective(budget_bytes: u64, b: &Breakdown, what: &str) -> Result<()> {
+    if budget_bytes > 0 && b.total > budget_bytes {
+        return Err(Error::new(format!(
+            "no cabe en --ram-budget {} MB: el tic {} deja {:.2} GB de pesos activos por token y el \
+             techo es {:.2} GB: no puede cumplirlo (atención {:.2} · expertos {:.2} · salida {:.2} · \
+             resto {:.2} GB)",
+            budget_bytes / 1_000_000,
+            what,
+            b.total as f64 / 1e9,
+            budget_bytes as f64 / 1e9,
+            b.attention as f64 / 1e9,
+            b.experts as f64 / 1e9,
+            b.output as f64 / 1e9,
+            (b.shared + b.router + b.norms + b.embedding) as f64 / 1e9,
+        )));
+    }
+    Ok(())
+}
+
+/// Bytes activos por token del manifiesto con controles F5.4.
+pub fn active_bytes_controlled(
+    m: &Architecture,
+    cap_experts: Option<usize>,
+    off_groups: Option<(usize, &[usize])>,
+) -> Result<u64> {
+    Ok(breakdown_controlled(m, cap_experts, off_groups)?.total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +396,37 @@ mod tests {
         assert!(err.contains("techo"), "{err}");
         assert!(err.contains("expertos"), "{err}");
         assert!(budget_error(&m, 65 * 1024 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn controlled_breakdown_caps_experts_and_skips_layers() {
+        let m = gptoss_like(4);
+        let full = breakdown(&m).unwrap();
+        let capped = breakdown_controlled(&m, Some(2), None).unwrap();
+        assert_eq!(capped.attention, full.attention);
+        assert_eq!(capped.experts, full.experts / 2);
+        assert_eq!(capped.total, full.total - full.experts / 2);
+
+        // Dos grupos de capas: apagar el grupo 0 quita la primera capa.
+        let two = breakdown_controlled(&m, Some(2), Some((2, &[0]))).unwrap();
+        assert_eq!(two.attention, capped.attention / 2);
+        assert_eq!(two.experts, capped.experts / 2);
+        // La salida y el embedding no dependen de las capas.
+        assert_eq!(two.output, full.output);
+        assert_eq!(two.embedding, full.embedding);
+        // Apagar todas las capas deja solo salida + embedding.
+        let none = breakdown_controlled(&m, None, Some((1, &[0]))).unwrap();
+        assert_eq!(none.total, full.output + full.embedding);
+
+        // El error de presupuesto efectivo usa el mismo estilo que F5.1.
+        let err = budget_error_effective(1_000_000, &full, "limitar expertos a 4 por capa")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no cabe en --ram-budget 1 MB"), "{err}");
+        assert!(
+            err.contains("el tic limitar expertos a 4 por capa deja"),
+            "{err}"
+        );
+        assert!(budget_error_effective(1_000_000_000_000, &none, "x").is_ok());
     }
 }

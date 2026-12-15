@@ -12,7 +12,9 @@ use cabrita::eval::{
 };
 use cabrita::memory;
 use cabrita::model::{rss_bytes, OlmoeModel};
-use cabrita::operators::{read_log, OperatorConfig, OperatorEvent, SessionLog, TicsTracker};
+use cabrita::operators::{
+    read_log, OperatorConfig, OperatorEvent, SessionLog, TicControl, TicReport, TicsTracker,
+};
 use cabrita::router::{evaluate_holdout, Activation, ActivationPolicy, TinyRouter, WorldTaxonomy};
 use cabrita::routes::{build_plan, LoadStats};
 use cabrita::server::{serve, ServeOptions};
@@ -151,6 +153,81 @@ struct SubsArgs {
     command: SubsCommand,
 }
 
+/// Flags comunes de los tics de arquitectura y presupuesto (F5.4).
+#[derive(Args, Clone, Debug, Default)]
+struct TicControlArgs {
+    /// Limita los expertos activos por capa (cap del top-k efectivo)
+    #[arg(long = "tics-cap-experts")]
+    cap_experts: Option<usize>,
+    /// Congela un subárbol: id de densities.subtrees o rol/afinidad (repetible o separado por comas)
+    #[arg(long = "tics-freeze", value_delimiter = ',')]
+    freeze: Vec<String>,
+    /// Número de grupos contiguos de capas para los tics de presupuesto
+    #[arg(long = "tics-layer-groups")]
+    layer_groups: Option<usize>,
+    /// Grupos de capas (0..G-1) apagados bajo el presupuesto (repetible o separados por coma)
+    #[arg(long = "tics-disable-group", value_delimiter = ',')]
+    disable_group: Vec<usize>,
+}
+
+impl TicControlArgs {
+    fn controls(&self) -> std::result::Result<Vec<TicControl>, String> {
+        let mut out = Vec::new();
+        if let Some(n) = self.cap_experts {
+            out.push(TicControl::CapExperts { per_layer: n });
+        }
+        for raw in &self.freeze {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Err("--tics-freeze vacío".to_string());
+            }
+            out.push(TicControl::FreezeSubtree {
+                subtree: t.to_string(),
+            });
+        }
+        if !self.disable_group.is_empty() && self.layer_groups.is_none() {
+            return Err("--tics-disable-group necesita --tics-layer-groups".to_string());
+        }
+        if let Some(g) = self.layer_groups {
+            let mut offs = self.disable_group.clone();
+            offs.sort_unstable();
+            offs.dedup();
+            for group in offs {
+                if group >= g {
+                    return Err(format!(
+                        "--tics-disable-group {group} fuera de 0..{}",
+                        g.saturating_sub(1)
+                    ));
+                }
+                out.push(TicControl::LayerGroup {
+                    groups: g,
+                    group,
+                    on: false,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn apply_tic_controls(
+    model: &OlmoeModel,
+    controls: &[TicControl],
+    ctx: usize,
+    expert_cache_mb: usize,
+    ram_budget_mb: usize,
+) -> cabrita::error::Result<Vec<TicReport>> {
+    let mut reports = Vec::new();
+    for control in controls {
+        reports.push(model.apply_tic(control.clone(), ctx, expert_cache_mb, ram_budget_mb)?);
+    }
+    Ok(reports)
+}
+
+fn is_budget_error(err: &cabrita::error::Error) -> bool {
+    err.to_string().contains("no cabe en --ram-budget")
+}
+
 #[derive(Args)]
 struct ChatArgs {
     /// Modelo .ukj
@@ -235,6 +312,9 @@ struct ChatArgs {
     /// Presupuesto de caché de pesos en Vulkan (MB)
     #[arg(long, default_value_t = 4096)]
     vulkan_cache_mb: u64,
+    /// Tics de arquitectura y presupuesto (F5.4)
+    #[command(flatten)]
+    tic_controls: TicControlArgs,
 }
 
 #[derive(Args)]
@@ -267,6 +347,9 @@ struct BenchArgs {
     /// Expulsa el .ukj de la page cache antes de medir (techo real en frío)
     #[arg(long)]
     drop_page_cache: bool,
+    /// Tics de arquitectura y presupuesto (F5.4)
+    #[command(flatten)]
+    tic_controls: TicControlArgs,
 }
 
 #[derive(Args)]
@@ -332,6 +415,18 @@ struct TicsArgs {
     /// Presupuesto de caché de pesos en Vulkan (MB)
     #[arg(long, default_value_t = 4096)]
     vulkan_cache_mb: u64,
+    /// Techo duro de RAM (MB) para los tics de arquitectura
+    #[arg(long = "ram-budget", default_value_t = 0)]
+    ram_budget_mb: usize,
+    /// Caché LRU de expertos residentes (MB; 0 = streaming)
+    #[arg(long, default_value_t = 3072)]
+    expert_cache_mb: usize,
+    /// Comprueba aplicar → ejecutar → revertir → ejecutar y compara la salida
+    #[arg(long)]
+    verify_reversal: bool,
+    /// Tics de arquitectura y presupuesto (F5.4)
+    #[command(flatten)]
+    tic_controls: TicControlArgs,
 }
 
 #[derive(Args)]
@@ -1231,7 +1326,15 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
         }
     }
     session.model.set_expert_cache_mb(args.expert_cache_mb);
-    if args.ram_budget_mb > 0 {
+    let tic_controls = match args.tic_controls.controls() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let tics_configured = !tic_controls.is_empty();
+    if !tics_configured && args.ram_budget_mb > 0 {
         let cfg = session.model.config().clone();
         let file_bytes = session.model.payload_len();
         match budget::enforce(
@@ -1369,6 +1472,54 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
         );
         operator_log = Some(path);
     }
+    let mut tic_reports: Vec<TicReport> = Vec::new();
+    let mut tic_budget: Option<cabrita::budget::TicBudget> = None;
+    if tics_configured {
+        match apply_tic_controls(
+            &session.model,
+            &tic_controls,
+            args.ctx,
+            args.expert_cache_mb,
+            args.ram_budget_mb,
+        ) {
+            Ok(reports) => tic_reports = reports,
+            Err(e) => {
+                let code = if is_budget_error(&e) { 3 } else { 2 };
+                eprintln!("error: {e}");
+                return ExitCode::from(code);
+            }
+        }
+        if args.ram_budget_mb > 0 {
+            match session.model.enforce_tic_budget(
+                args.ctx,
+                args.expert_cache_mb,
+                args.ram_budget_mb,
+            ) {
+                Ok(plan) => {
+                    if plan.working_streamed_bytes > 0 {
+                        eprintln!(
+                            "aviso: el archivo no cabe entero en --ram-budget: {} en page cache, {} desde disco por pasada",
+                            budget::fmt_bytes(plan.working_cached_bytes),
+                            budget::fmt_bytes(plan.working_streamed_bytes),
+                        );
+                    }
+                    tic_budget = Some(plan);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(3);
+                }
+            }
+        } else {
+            tic_budget = session
+                .model
+                .current_tic_budget(args.ctx, args.expert_cache_mb, args.ram_budget_mb)
+                .ok();
+        }
+        for report in &tic_reports {
+            eprintln!("{}", report.message);
+        }
+    }
     let opts = gen_options(&args);
 
     if let Some(prompt) = &args.prompt {
@@ -1407,6 +1558,9 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
                         "metrics": metrics,
                         "tics_actions": session.model.tics_actions(),
                         "operator_log": operator_log.as_ref().map(|p| p.display().to_string()),
+                        "tic_state": session.model.tic_state(),
+                        "tic_reports": &tic_reports,
+                        "tic_budget": &tic_budget,
                         "backend": args.backend,
                         "vulkan_cached_bytes": session.model.vulkan_cached_bytes(),
                         "router": router_info.as_ref().map(|(a, n)| serde_json::json!({
@@ -1876,7 +2030,62 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
         }
     }
     session.model.set_expert_cache_mb(args.expert_cache_mb);
-    if args.ram_budget_mb > 0 {
+    let tic_controls = match args.tic_controls.controls() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let tics_configured = !tic_controls.is_empty();
+    let mut tic_reports: Vec<TicReport> = Vec::new();
+    let mut tic_budget: Option<cabrita::budget::TicBudget> = None;
+    if tics_configured {
+        match apply_tic_controls(
+            &session.model,
+            &tic_controls,
+            args.ctx,
+            args.expert_cache_mb,
+            args.ram_budget_mb,
+        ) {
+            Ok(reports) => tic_reports = reports,
+            Err(e) => {
+                let code = if is_budget_error(&e) { 3 } else { 2 };
+                eprintln!("error: {e}");
+                return ExitCode::from(code);
+            }
+        }
+        if args.ram_budget_mb > 0 {
+            match session.model.enforce_tic_budget(
+                args.ctx,
+                args.expert_cache_mb,
+                args.ram_budget_mb,
+            ) {
+                Ok(plan) => {
+                    if plan.working_streamed_bytes > 0 {
+                        eprintln!(
+                            "aviso: el archivo no cabe entero en --ram-budget: {} en page cache, {} desde disco por pasada",
+                            budget::fmt_bytes(plan.working_cached_bytes),
+                            budget::fmt_bytes(plan.working_streamed_bytes),
+                        );
+                    }
+                    tic_budget = Some(plan);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(3);
+                }
+            }
+        } else {
+            tic_budget = session
+                .model
+                .current_tic_budget(args.ctx, args.expert_cache_mb, args.ram_budget_mb)
+                .ok();
+        }
+        for report in &tic_reports {
+            eprintln!("{}", report.message);
+        }
+    } else if args.ram_budget_mb > 0 {
         let cfg = session.model.config().clone();
         let file_bytes = session.model.payload_len();
         match budget::enforce(
@@ -1961,6 +2170,9 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
                     "decode_gb_s": decode_gb_s,
                     "prefill_gb_s": prefill_gb_s,
                     "memory": report,
+                    "tic_state": session.model.tic_state(),
+                    "tic_reports": &tic_reports,
+                    "tic_budget": &tic_budget,
                 }));
             } else {
                 println!("carga: {load_ms:.0} ms");
@@ -1974,6 +2186,24 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
                     decode_gb_s,
                     prefill_gb_s,
                 );
+                if let Some(state) = tic_reports.last().map(|r| &r.state) {
+                    println!(
+                        "[tics] cap={:?} · congelados={} · grupos={:?}",
+                        state.cap_experts,
+                        state.frozen.len(),
+                        state.layer_groups
+                    );
+                }
+                if let Some(b) = &tic_budget {
+                    println!(
+                        "[presupuesto tics] residente {} · congelado {} · trabajo {} (page cache {} · disco {})",
+                        budget::fmt_bytes(b.resident_bytes),
+                        budget::fmt_bytes(b.frozen_extra_bytes),
+                        budget::fmt_bytes(b.working_bytes),
+                        budget::fmt_bytes(b.working_cached_bytes),
+                        budget::fmt_bytes(b.working_streamed_bytes),
+                    );
+                }
                 if let Some(arch) = &report.architecture {
                     let declared = arch
                         .get("declared_bytes_per_token")
@@ -2017,6 +2247,15 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
     }
 }
 
+fn run_prompt(
+    session: &mut ChatSession,
+    prompt: &str,
+    opts: &GenOptions,
+) -> cabrita::error::Result<(String, TurnMetrics)> {
+    session.reset();
+    session.respond(prompt, opts, |_| {})
+}
+
 fn cmd_tics(args: TicsArgs) -> ExitCode {
     let cfg = operator_config(args.normal, args.anomalous);
     if let Err(e) = cfg.validate() {
@@ -2052,6 +2291,14 @@ fn cmd_tics(args: TicsArgs) -> ExitCode {
                 }
             }
         }
+        session.model.set_expert_cache_mb(args.expert_cache_mb);
+        let tic_controls = match args.tic_controls.controls() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
         if let Err(e) = session.model.start_tics(cfg.clone(), log_path.clone()) {
             eprintln!("error: {e}");
             return ExitCode::from(2);
@@ -2065,14 +2312,85 @@ fn cmd_tics(args: TicsArgs) -> ExitCode {
             seed: 42,
             stream: false,
         };
-        let result = session.respond(&args.prompt, &opts, |_| {});
-        let (response, metrics) = match result {
+        let baseline = if args.verify_reversal {
+            match run_prompt(&mut session, &args.prompt, &opts) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            None
+        };
+        let mut tic_reports: Vec<TicReport> = Vec::new();
+        if !tic_controls.is_empty() {
+            match apply_tic_controls(
+                &session.model,
+                &tic_controls,
+                args.ctx,
+                args.expert_cache_mb,
+                args.ram_budget_mb,
+            ) {
+                Ok(reports) => tic_reports = reports,
+                Err(e) => {
+                    let code = if is_budget_error(&e) { 3 } else { 2 };
+                    eprintln!("error: {e}");
+                    return ExitCode::from(code);
+                }
+            }
+        }
+        let tic_budget = if args.ram_budget_mb > 0 && !tic_controls.is_empty() {
+            match session.model.enforce_tic_budget(
+                args.ctx,
+                args.expert_cache_mb,
+                args.ram_budget_mb,
+            ) {
+                Ok(plan) => Some(plan),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(3);
+                }
+            }
+        } else {
+            session
+                .model
+                .current_tic_budget(args.ctx, args.expert_cache_mb, args.ram_budget_mb)
+                .ok()
+        };
+        let (response, metrics) = match run_prompt(&mut session, &args.prompt, &opts) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("error: {e}");
                 return ExitCode::from(2);
             }
         };
+        let state_with_tics = session.model.tic_state();
+        let mut reversal: Option<serde_json::Value> = None;
+        if let Some((base_text, _)) = &baseline {
+            if let Err(e) = session.model.revert_tics() {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            let (reverted, _) = match run_prompt(&mut session, &args.prompt, &opts) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let equal = *base_text == response && base_text == &reverted;
+            reversal = Some(serde_json::json!({
+                "baseline": base_text,
+                "with_tics": &response,
+                "reverted": reverted,
+                "reversible": equal,
+                "state_after_revert": session.model.tic_state(),
+            }));
+            if !equal && args.json {
+                // Se informa igual; el test duro de reversibilidad es Rust.
+            }
+        }
         let tracker = session.model.take_tics();
         let transitions = tracker.map(|t| t.into_transitions()).unwrap_or_default();
         let actions = session.model.tics_actions();
@@ -2083,6 +2401,10 @@ fn cmd_tics(args: TicsArgs) -> ExitCode {
                 "metrics": metrics,
                 "actions": actions,
                 "transitions": transitions,
+                "tic_state": state_with_tics,
+                "tic_reports": tic_reports,
+                "tic_budget": tic_budget,
+                "reversal": reversal,
                 "log": log_path.as_ref().map(|p| p.display().to_string()),
             }));
         } else {
@@ -2102,11 +2424,44 @@ fn cmd_tics(args: TicsArgs) -> ExitCode {
                     tr.action
                 );
             }
+            for report in &tic_reports {
+                println!("{}", report.message);
+            }
+            if let Some(b) = &tic_budget {
+                println!(
+                    "presupuesto tics: residente {} · congelado {} · trabajo {} (page cache {} · disco {})",
+                    budget::fmt_bytes(b.resident_bytes),
+                    budget::fmt_bytes(b.frozen_extra_bytes),
+                    budget::fmt_bytes(b.working_bytes),
+                    budget::fmt_bytes(b.working_cached_bytes),
+                    budget::fmt_bytes(b.working_streamed_bytes),
+                );
+            }
+            if let Some(r) = &reversal {
+                println!(
+                    "reversibilidad: {}",
+                    if r["reversible"].as_bool().unwrap_or(false) {
+                        "OK (idéntica sin tics)"
+                    } else {
+                        "FALLA"
+                    }
+                );
+            }
             if let Some(path) = &log_path {
                 println!("log: {}", path.display());
             }
         }
         return ExitCode::SUCCESS;
+    }
+
+    if !args
+        .tic_controls
+        .controls()
+        .map(|c| c.is_empty())
+        .unwrap_or(false)
+    {
+        eprintln!("error: los flags --tics-* necesitan --model");
+        return ExitCode::from(2);
     }
 
     // Demostración sintética: 1/s (normal), 8/s (histéresis), 25/s (anómalo)

@@ -17,7 +17,10 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::format::{validate_header, Header, SUBS_MAGIC};
-use crate::operators::{OperatorConfig, OperatorEvent, SessionLog, TicsTracker};
+use crate::operators::{
+    ExecutionMapEntry, FrozenSubtree, LayerGroupsState, OperatorConfig, OperatorEvent, SessionLog,
+    TicControl, TicReport, TicState, TicsTracker,
+};
 use crate::quant::{self, dequant_row, QuantType};
 use crate::reader::{SubsFile, UkjFile};
 use crate::tokenizer::Tokenizer;
@@ -112,6 +115,14 @@ impl ExpertCache {
     fn is_resident(&self, key: (usize, usize)) -> bool {
         self.ranges.contains_key(&key)
     }
+
+    /// Olvida las entradas de una capa cuando sus páginas se sueltan por un
+    /// tic de grupo de capas apagado.
+    fn drop_layer(&mut self, layer: usize) {
+        self.entries.retain(|&(l, _)| l != layer);
+        self.ranges.retain(|&(l, _), _| l != layer);
+        self.bytes = self.ranges.values().flatten().map(|r| r.2).sum();
+    }
 }
 
 fn profile_enabled() -> bool {
@@ -159,7 +170,7 @@ pub struct OlmoeConfig {
     pub rope_scaling_type: String,
     pub rope_scaling_factor: f32,
     pub rope_scaling_original_context: usize,
-    inv_freq: Vec<f32>,
+    pub(crate) inv_freq: Vec<f32>,
 }
 
 fn meta_u64(meta: &serde_json::Map<String, Value>, key: &str) -> Result<usize> {
@@ -562,6 +573,14 @@ pub struct OlmoeModel {
     tics_actions: Cell<u64>,
     /// Backend Vulkan opcional; None usa la ruta CPU.
     vulkan: RefCell<Option<crate::vulkan::VulkanBackend>>,
+    /// Estado de ejecución de los controles F5.4 (cap de expertos, subárboles
+    /// congelados, grupos de capas apagados). Los pesos no se modifican.
+    tic_state: RefCell<TicState>,
+    tic_control_actions: Cell<u64>,
+    /// Mapa de ejecución `.subs` v2 retenido para validar los tics por
+    /// subárbol; vacío si el modelo se abrió desde un `.ukj`.
+    execution_map: Vec<ExecutionMapEntry>,
+    subs_version: Option<u32>,
     /// Caché LRU acotada de subparámetros (expertos) residentes.
     expert_cache: RefCell<ExpertCache>,
     /// Contadores de perfilado (ns dentro de matvec y número de llamadas).
@@ -574,9 +593,9 @@ pub struct OlmoeModel {
     profile_norm_ns: Cell<u64>,
     profile_layer_ns: Cell<u64>,
     profile_moe_ns: Cell<u64>,
-    /// Rangos del payload .subs v2 (offset, bytes) en orden de carga, para
-    /// prefetch con `MADV_WILLNEED` antes del primer prefill.
-    prefetch_ranges: Vec<(u64, u64)>,
+    /// Rangos del payload .subs v2 (offset, bytes, capa) en orden de carga,
+    /// para prefetch con `MADV_WILLNEED` antes del primer prefill.
+    prefetch_ranges: Vec<(u64, u64, Option<usize>)>,
     prefetch_done: Cell<bool>,
 }
 
@@ -596,7 +615,8 @@ impl OlmoeModel {
         verify_payload: bool,
         verify_trailer: bool,
     ) -> Result<Self> {
-        let (primary, prefetch_ranges) = Self::open_primary(path, verify_payload, verify_trailer)?;
+        let (primary, prefetch_ranges, execution_map, subs_version) =
+            Self::open_primary(path, verify_payload, verify_trailer)?;
         // F5.1: un manifiesto de arquitectura incoherente no debe llegar a
         // ejecutar el modelo. `inspect`/`verify` sí pueden abrirlo y señalar
         // el problema.
@@ -923,6 +943,10 @@ impl OlmoeModel {
             tics: RefCell::new(None),
             operator_log: RefCell::new(None),
             tics_actions: Cell::new(0),
+            tic_state: RefCell::new(TicState::default()),
+            tic_control_actions: Cell::new(0),
+            execution_map,
+            subs_version,
             vulkan: RefCell::new(None),
             expert_cache: RefCell::new(ExpertCache::new(expert_cache_bytes())),
             profile_ns: Cell::new(0),
@@ -945,7 +969,12 @@ impl OlmoeModel {
         path: &Path,
         verify_payload: bool,
         verify_trailer: bool,
-    ) -> Result<(UkjFile, Vec<(u64, u64)>)> {
+    ) -> Result<(
+        UkjFile,
+        Vec<(u64, u64, Option<usize>)>,
+        Vec<ExecutionMapEntry>,
+        Option<u32>,
+    )> {
         let mut f = File::open(path)
             .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", path.display())))?;
         let mut magic = [0u8; 4];
@@ -963,10 +992,27 @@ impl OlmoeModel {
             if let Some(manifest) = &header.architecture {
                 crate::arch::validate(manifest)?;
             }
+            let execution_map: Vec<ExecutionMapEntry> = if subs.header.version >= 2 {
+                subs.header
+                    .entries
+                    .iter()
+                    .map(|e| ExecutionMapEntry {
+                        tensor: e.tensor.clone(),
+                        index: e.index,
+                        role: e.role.clone(),
+                        affinity: e.affinity.clone(),
+                        density: e.density.clone(),
+                        load_order: e.load_order,
+                        nbytes: e.nbytes,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // El mapa de ejecución ordena la precarga: solo expertos, en su
             // orden de carga lógica, con un techo de bytes configurable.
             // Los offsets de las entradas v2 son relativos al payload .subs.
-            let mut prefetch: Vec<(u64, u64)> = Vec::new();
+            let mut prefetch: Vec<(u64, u64, Option<usize>)> = Vec::new();
             if subs.header.version >= 2 {
                 let budget_mb: u64 = std::env::var("CABRITA_PREFETCH_MB")
                     .ok()
@@ -984,7 +1030,7 @@ impl OlmoeModel {
                     if e.nbytes > budget {
                         continue;
                     }
-                    prefetch.push((e.offset, e.nbytes));
+                    prefetch.push((e.offset, e.nbytes, tensor_layer(&e.tensor)));
                     budget -= e.nbytes;
                 }
             }
@@ -994,11 +1040,15 @@ impl OlmoeModel {
                     header,
                 },
                 prefetch,
+                execution_map,
+                Some(subs.header.version),
             ));
         }
         Ok((
             UkjFile::open(path, verify_payload, verify_trailer)?,
             Vec::new(),
+            Vec::new(),
+            None,
         ))
     }
 
@@ -1014,9 +1064,17 @@ impl OlmoeModel {
         if !matches!(std::env::var("CABRITA_SUBS_PREFETCH").as_deref(), Ok("1")) {
             return 0;
         }
+        if self.experts_frozen() {
+            return 0;
+        }
         let page = PAGE_SIZE as usize;
         let mut touched = 0u64;
-        for &(offset, len) in &self.prefetch_ranges {
+        for &(offset, len, layer) in &self.prefetch_ranges {
+            if let Some(l) = layer {
+                if !self.layer_enabled(l) {
+                    continue;
+                }
+            }
             let Some(part) = self.parts.first() else {
                 break;
             };
@@ -1242,6 +1300,692 @@ impl OlmoeModel {
         self.tics_actions.get()
     }
 
+    /// Estado vigente de los controles de arquitectura F5.4.
+    pub fn tic_state(&self) -> TicState {
+        self.tic_state.borrow().clone()
+    }
+
+    /// Número de acciones de controles F5.4 ejecutadas (aplicar/revertir).
+    pub fn tic_control_actions(&self) -> u64 {
+        self.tic_control_actions.get()
+    }
+
+    /// Mapa de ejecución `.subs` v2 retenido (vacío si se abrió un `.ukj`).
+    pub fn execution_map(&self) -> &[ExecutionMapEntry] {
+        &self.execution_map
+    }
+
+    pub fn subs_version(&self) -> Option<u32> {
+        self.subs_version
+    }
+
+    fn reset_expert_cache(&self) {
+        let budget = self.expert_cache.borrow().budget;
+        *self.expert_cache.borrow_mut() = ExpertCache::new(budget);
+    }
+
+    fn forget_experts_layer(&self, layer: usize) {
+        self.expert_cache.borrow_mut().drop_layer(layer);
+    }
+
+    fn is_role_frozen(&self, role: &str) -> bool {
+        self.tic_state
+            .borrow()
+            .frozen
+            .iter()
+            .any(|f| f.roles.iter().any(|r| r == role))
+    }
+
+    fn experts_frozen(&self) -> bool {
+        self.is_role_frozen("expert")
+    }
+
+    fn layer_enabled(&self, layer: usize) -> bool {
+        state_layer_enabled(self.cfg.layers, &self.tic_state.borrow(), layer)
+    }
+
+    fn effective_moe_k(&self, available: usize) -> usize {
+        let k = self.cfg.top_k.min(available);
+        match self.tic_state.borrow().cap_experts {
+            Some(cap) => k.min(cap),
+            None => k,
+        }
+    }
+
+    fn working_bytes(&self, state: &TicState) -> u64 {
+        self.tensors
+            .values()
+            .filter(|t| match tensor_layer(&t.name) {
+                Some(l) => state_layer_enabled(self.cfg.layers, state, l),
+                None => true,
+            })
+            .map(|t| t.nbytes)
+            .sum()
+    }
+
+    fn plan_for_state(
+        &self,
+        state: &TicState,
+        ctx: usize,
+        expert_cache_mb: usize,
+        ram_budget_mb: usize,
+    ) -> Result<(crate::budget::TicBudget, Option<crate::arch::Breakdown>)> {
+        let working = self.working_bytes(state);
+        let plan = crate::budget::tic_plan(
+            &self.cfg,
+            ctx,
+            expert_cache_mb,
+            ram_budget_mb,
+            state.frozen_expert_bytes(),
+            state.frozen_other_bytes(),
+            working,
+        );
+        let breakdown = match self.manifest() {
+            Some(m) => {
+                let off = state
+                    .layer_groups
+                    .as_ref()
+                    .map(|lg| (lg.groups, lg.off.as_slice()));
+                Some(crate::arch::breakdown_controlled(
+                    m,
+                    state.cap_experts,
+                    off,
+                )?)
+            }
+            None => None,
+        };
+        Ok((plan, breakdown))
+    }
+
+    /// Resuelve un nombre de subárbol a los tensores/subparámetros reales del
+    /// modelo. Acepta ids de `densities.subtrees` (F5.2) o selectores de rol
+    /// (`experts`, `dense`, `attention`, …). Con `.subs` v2 exige coherencia
+    /// con el mapa de ejecución (rol, afinidad, densidad, load_order).
+    fn resolve_freeze(&self, raw: &str) -> Result<FrozenSubtree> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(Error::new(
+                "subárbol vacío: usa un id de densities.subtrees o un rol/afinidad (experts, dense, attention, router, shared, embedding, output, norm, other)",
+            ));
+        }
+        let density_subtree = self
+            .ukj
+            .header
+            .densities
+            .subtrees
+            .iter()
+            .find(|st| st.id == name);
+        let (selectors, density_code): (Vec<String>, Option<String>) =
+            if let Some(st) = density_subtree {
+                (st.roles.clone(), Some(st.code.clone()))
+            } else if crate::format::density_selector_roles(name).is_some() {
+                (vec![name.to_string()], None)
+            } else {
+                let mut ok = String::from(
+                "expert/experts, attention, router, shared, embedding, output, norm, other, dense",
+            );
+                if !self.ukj.header.densities.subtrees.is_empty() {
+                    let mut ids: Vec<&str> = self
+                        .ukj
+                        .header
+                        .densities
+                        .subtrees
+                        .iter()
+                        .map(|s| s.id.as_str())
+                        .collect();
+                    ids.sort_unstable();
+                    ok = format!("{} o subárboles declarados: {}", ok, ids.join(", "));
+                }
+                return Err(Error::new(format!(
+                    "subárbol desconocido '{name}' para congelar; usa {ok}"
+                )));
+            };
+        let mut roles: Vec<String> = Vec::new();
+        for sel in &selectors {
+            let rs = crate::format::density_selector_roles(sel).ok_or_else(|| {
+                Error::new(format!("subárbol '{name}': selector desconocido '{sel}'"))
+            })?;
+            for r in rs {
+                if !roles.iter().any(|x| x == r) {
+                    roles.push((*r).to_string());
+                }
+            }
+        }
+
+        let mut tensors = 0usize;
+        let mut subs = 0usize;
+        let mut bytes = 0u64;
+        let mut expert_bytes = 0u64;
+        let mut layers: Vec<usize> = Vec::new();
+        let mut densities: Vec<String> = Vec::new();
+        for t in self.tensors.values() {
+            let role = crate::format::density_role(&t.name);
+            if !roles.iter().any(|r| r == role) {
+                continue;
+            }
+            tensors += 1;
+            subs += t.subs.len();
+            bytes += t.nbytes;
+            if role == "expert" {
+                expert_bytes += t.nbytes;
+            }
+            if let Some(l) = tensor_layer(&t.name) {
+                if !layers.contains(&l) {
+                    layers.push(l);
+                }
+            }
+            if let Some(d) = &t.density {
+                if let Some(code) = &density_code {
+                    if d != code {
+                        return Err(Error::new(format!(
+                            "subárbol '{name}': densidad {d} incoherente en '{}' (el subárbol declara {code})",
+                            t.name
+                        )));
+                    }
+                }
+                if !densities.contains(d) {
+                    densities.push(d.clone());
+                }
+            }
+        }
+        if tensors == 0 {
+            return Err(Error::new(format!(
+                "subárbol '{name}' (roles: {}): no cubre ningún tensor/subparámetro del modelo",
+                roles.join(", ")
+            )));
+        }
+        layers.sort_unstable();
+        densities.sort();
+
+        let mut map_entries = 0usize;
+        let mut load_order_min: Option<u32> = None;
+        let mut load_order_max: Option<u32> = None;
+        let mut affinities: Vec<String> = Vec::new();
+        if !self.execution_map.is_empty() {
+            let mut map_bytes = 0u64;
+            for e in &self.execution_map {
+                if !roles.iter().any(|r| r == &e.role) {
+                    continue;
+                }
+                if e.affinity != crate::format::subs_affinity(&e.role) {
+                    return Err(Error::new(format!(
+                        "mapa .subs v2 incoherente para el subárbol '{name}': {} usa afinidad '{}' y el rol '{}' exige '{}'",
+                        e.tensor,
+                        e.affinity,
+                        e.role,
+                        crate::format::subs_affinity(&e.role)
+                    )));
+                }
+                if let Some(code) = &density_code {
+                    if let Some(d) = &e.density {
+                        if d != code {
+                            return Err(Error::new(format!(
+                                "mapa .subs v2 incoherente para el subárbol '{name}': {} sub {} tiene densidad {d} y el subárbol declara {code}",
+                                e.tensor, e.index
+                            )));
+                        }
+                    }
+                }
+                map_entries += 1;
+                map_bytes += e.nbytes;
+                load_order_min =
+                    Some(load_order_min.map_or(e.load_order, |m: u32| m.min(e.load_order)));
+                load_order_max =
+                    Some(load_order_max.map_or(e.load_order, |m: u32| m.max(e.load_order)));
+                if !affinities.contains(&e.affinity) {
+                    affinities.push(e.affinity.clone());
+                }
+            }
+            if map_entries == 0 {
+                return Err(Error::new(format!(
+                    "el mapa .subs v2 no tiene entradas para el subárbol '{name}' (roles: {})",
+                    roles.join(", ")
+                )));
+            }
+            if map_bytes != bytes {
+                return Err(Error::new(format!(
+                    "el mapa .subs v2 no coincide con la cabecera para el subárbol '{name}': {map_bytes} B en el mapa y {bytes} B en los tensores"
+                )));
+            }
+            affinities.sort();
+        }
+
+        Ok(FrozenSubtree {
+            name: name.to_string(),
+            roles,
+            density: density_code,
+            densities,
+            tensors,
+            subs,
+            bytes,
+            expert_bytes,
+            other_bytes: bytes - expert_bytes,
+            layers,
+            map_entries,
+            load_order_min,
+            load_order_max,
+            affinities,
+        })
+    }
+
+    /// Aplica un control de arquitectura F5.4. Valida el estado resultante
+    /// contra `--ram-budget` (estilo F4.1, MB decimales) y los subárboles
+    /// F5.2/F5.3 antes de tocar el estado de ejecución. Nunca escribe pesos.
+    pub fn apply_tic(
+        &self,
+        control: TicControl,
+        ctx: usize,
+        expert_cache_mb: usize,
+        ram_budget_mb: usize,
+    ) -> Result<TicReport> {
+        let current = self.tic_state();
+        let label = control.label();
+        let mut proposed = current.clone();
+        let mut bytes_advised = 0u64;
+        let mut advice_tensors: Vec<String> = Vec::new();
+        let mut layers_off: Vec<usize> = Vec::new();
+        let mut clear_cache = false;
+        let mut changed = true;
+
+        match &control {
+            TicControl::CapExperts { per_layer } => {
+                if *per_layer == 0 {
+                    return Err(Error::new(
+                        "tic limitar expertos: se necesita al menos 1 experto activo por capa",
+                    ));
+                }
+                if self.cfg.experts == 0 {
+                    return Err(Error::new(
+                        "tic limitar expertos: el modelo no tiene expertos enrutados",
+                    ));
+                }
+                if *per_layer > self.cfg.experts {
+                    return Err(Error::new(format!(
+                        "tic limitar expertos a {per_layer}: el modelo tiene {} expertos por capa",
+                        self.cfg.experts
+                    )));
+                }
+                changed = proposed.cap_experts != Some(*per_layer);
+                proposed.cap_experts = Some(*per_layer);
+            }
+            TicControl::FreezeSubtree { subtree } => {
+                let frozen = self.resolve_freeze(subtree)?;
+                if let Some(existing) = proposed.frozen.iter().find(|f| {
+                    f.name == frozen.name || f.roles.iter().any(|r| frozen.roles.contains(r))
+                }) {
+                    if existing.name == frozen.name && existing.roles == frozen.roles {
+                        changed = false;
+                    } else {
+                        return Err(Error::new(format!(
+                            "el subárbol '{}' se solapa con el subárbol congelado '{}' (roles: {})",
+                            frozen.name,
+                            existing.name,
+                            existing.roles.join(", ")
+                        )));
+                    }
+                } else {
+                    if let Some(lg) = &proposed.layer_groups {
+                        for &l in &frozen.layers {
+                            let g = crate::operators::layer_group_of(l, self.cfg.layers, lg.groups);
+                            if lg.off.contains(&g) {
+                                return Err(Error::new(format!(
+                                    "no se puede congelar el subárbol '{}': la capa {l} pertenece al grupo apagado {g}/{}",
+                                    frozen.name, lg.groups
+                                )));
+                            }
+                        }
+                    }
+                    if frozen.roles.iter().any(|r| r == "expert") {
+                        clear_cache = true;
+                    }
+                    advice_tensors = self
+                        .tensors
+                        .values()
+                        .filter(|t| {
+                            let role = crate::format::density_role(&t.name);
+                            frozen.roles.iter().any(|r| r == role)
+                        })
+                        .map(|t| t.name.clone())
+                        .collect();
+                    proposed.frozen.push(frozen);
+                    proposed.frozen.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+            }
+            TicControl::LayerGroup { groups, group, on } => {
+                if *groups == 0 || *groups > self.cfg.layers {
+                    return Err(Error::new(format!(
+                        "tic grupos de capas: {groups} grupos inválidos para {} capas (usa 1..={})",
+                        self.cfg.layers, self.cfg.layers
+                    )));
+                }
+                if *group >= *groups {
+                    return Err(Error::new(format!(
+                        "tic grupo de capas: grupo {group} fuera de 0..{}",
+                        groups - 1
+                    )));
+                }
+                if !*on {
+                    for f in &proposed.frozen {
+                        for &l in &f.layers {
+                            if crate::operators::layer_group_of(l, self.cfg.layers, *groups)
+                                == *group
+                                && state_layer_enabled(self.cfg.layers, &current, l)
+                            {
+                                return Err(Error::new(format!(
+                                    "no se puede apagar el grupo de capas {group}/{groups}: contiene el subárbol congelado '{}' (capa {l})",
+                                    f.name
+                                )));
+                            }
+                        }
+                    }
+                }
+                {
+                    let lg = proposed
+                        .layer_groups
+                        .get_or_insert_with(|| LayerGroupsState {
+                            groups: *groups,
+                            off: Vec::new(),
+                        });
+                    if lg.groups != *groups {
+                        lg.groups = *groups;
+                        lg.off.clear();
+                    }
+                    if *on {
+                        changed = lg.off.contains(group);
+                        lg.off.retain(|g| g != group);
+                    } else {
+                        changed = !lg.off.contains(group);
+                        if changed {
+                            lg.off.push(*group);
+                            lg.off.sort_unstable();
+                        }
+                    }
+                    if lg.off.is_empty() {
+                        proposed.layer_groups = None;
+                    }
+                }
+                for l in 0..self.cfg.layers {
+                    let was = state_layer_enabled(self.cfg.layers, &current, l);
+                    let now = state_layer_enabled(self.cfg.layers, &proposed, l);
+                    if was && !now {
+                        layers_off.push(l);
+                    }
+                }
+            }
+        }
+
+        let (plan, breakdown) =
+            self.plan_for_state(&proposed, ctx, expert_cache_mb, ram_budget_mb)?;
+        if changed && ram_budget_mb > 0 {
+            if !plan.fits {
+                return Err(crate::budget::tic_budget_error(
+                    &label,
+                    ram_budget_mb,
+                    &plan,
+                ));
+            }
+            if let Some(bd) = &breakdown {
+                if bd.total > plan.ram_budget_bytes {
+                    crate::arch::budget_error_effective(plan.ram_budget_bytes, bd, &label)?;
+                }
+            }
+            let prev_working = self.working_bytes(&current);
+            if plan.working_bytes > prev_working && plan.working_bytes > plan.page_cache_allowance {
+                return Err(crate::budget::tic_working_error(
+                    &label,
+                    ram_budget_mb,
+                    &plan,
+                ));
+            }
+        }
+
+        if changed {
+            match &control {
+                TicControl::CapExperts { .. } => {}
+                TicControl::FreezeSubtree { .. } => {
+                    for name in &advice_tensors {
+                        bytes_advised += self.madvise_tensor(name, MADV_WILLNEED);
+                    }
+                    if clear_cache {
+                        self.reset_expert_cache();
+                    }
+                }
+                TicControl::LayerGroup { .. } => {
+                    for &l in &layers_off {
+                        bytes_advised += self.madvise_layer_all(l, MADV_DONTNEED);
+                        self.forget_experts_layer(l);
+                    }
+                }
+            }
+            *self.tic_state.borrow_mut() = proposed.clone();
+            let (target, state_str, action) = match &control {
+                TicControl::CapExperts { per_layer } => (
+                    "expert".to_string(),
+                    "capped".to_string(),
+                    format!("cap-experts · {per_layer} por capa"),
+                ),
+                TicControl::FreezeSubtree { subtree } => (
+                    format!("subtree:{}", subtree.trim()),
+                    "frozen".to_string(),
+                    format!(
+                        "freeze · {} bytes",
+                        proposed
+                            .frozen
+                            .iter()
+                            .find(|f| f.name == subtree.trim())
+                            .map(|f| f.bytes)
+                            .unwrap_or(0)
+                    ),
+                ),
+                TicControl::LayerGroup { groups, group, on } => (
+                    format!("layers:{group}/{groups}"),
+                    if *on { "on" } else { "off" }.to_string(),
+                    format!("layer-group · {groups} grupos"),
+                ),
+            };
+            self.log_control_event(
+                &target,
+                &state_str,
+                format!("{action} · {bytes_advised} bytes"),
+            );
+        }
+        let message = if changed {
+            format!(
+                "tic aplicado: {} · {} bytes aconsejados",
+                control.label(),
+                bytes_advised
+            )
+        } else {
+            format!("tic sin cambios: {}", control.label())
+        };
+        Ok(TicReport {
+            control,
+            action: "apply",
+            changed,
+            bytes_advised,
+            state: proposed,
+            budget: Some(plan),
+            message,
+        })
+    }
+
+    /// Revierte un control concreto sin aplicar comprobaciones de presupuesto:
+    /// la vuelta al estado base siempre debe poder completarse.
+    pub fn revert_tic(&self, control: &TicControl) -> Result<TicReport> {
+        let mut proposed = self.tic_state();
+        let mut changed = false;
+        let mut clear_cache = false;
+        match control {
+            TicControl::CapExperts { .. } => {
+                changed = proposed.cap_experts.take().is_some();
+            }
+            TicControl::FreezeSubtree { subtree } => {
+                let name = subtree.trim();
+                let pos = proposed
+                    .frozen
+                    .iter()
+                    .position(|f| f.name == name)
+                    .or_else(|| {
+                        self.resolve_freeze(name)
+                            .ok()
+                            .and_then(|f| proposed.frozen.iter().position(|x| x.roles == f.roles))
+                    });
+                if let Some(pos) = pos {
+                    let f = proposed.frozen.remove(pos);
+                    clear_cache = f.roles.iter().any(|r| r == "expert");
+                    changed = true;
+                }
+            }
+            TicControl::LayerGroup { groups, group, .. } => {
+                if let Some(lg) = &mut proposed.layer_groups {
+                    if lg.groups == *groups {
+                        let before = lg.off.len();
+                        lg.off.retain(|g| g != group);
+                        changed = lg.off.len() != before;
+                        if lg.off.is_empty() {
+                            proposed.layer_groups = None;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            if clear_cache {
+                self.reset_expert_cache();
+            }
+            *self.tic_state.borrow_mut() = proposed.clone();
+            self.log_control_event(
+                &format!("revert:{}", control.kind()),
+                "reverted",
+                format!("revert · {}", control.label()),
+            );
+        }
+        Ok(TicReport {
+            control: control.clone(),
+            action: "revert",
+            changed,
+            bytes_advised: 0,
+            state: proposed,
+            budget: None,
+            message: format!("tic revertido: {}", control.label()),
+        })
+    }
+
+    /// Revierte todos los controles de arquitectura y deja el estado de
+    /// ejecución por defecto (el modelo completo, sin cap ni congelados).
+    pub fn revert_tics(&self) -> Result<TicState> {
+        let current = self.tic_state();
+        if !current.is_default() {
+            self.reset_expert_cache();
+            *self.tic_state.borrow_mut() = TicState::default();
+            self.log_control_event(
+                "all",
+                "reverted",
+                "revert · todos los tics de arquitectura".to_string(),
+            );
+        }
+        Ok(self.tic_state())
+    }
+
+    /// Comprueba el estado de controles actual contra el presupuesto y el
+    /// manifiesto efectivo (F5.1 + F5.4). Se usa tras aplicar los tics de CLI.
+    pub fn enforce_tic_budget(
+        &self,
+        ctx: usize,
+        expert_cache_mb: usize,
+        ram_budget_mb: usize,
+    ) -> Result<crate::budget::TicBudget> {
+        let state = self.tic_state();
+        let (plan, breakdown) = self.plan_for_state(&state, ctx, expert_cache_mb, ram_budget_mb)?;
+        if ram_budget_mb > 0 {
+            if let Some(bd) = &breakdown {
+                if bd.total > plan.ram_budget_bytes {
+                    crate::arch::budget_error_effective(plan.ram_budget_bytes, bd, "aplicado")?;
+                }
+            }
+            if !plan.fits {
+                return Err(crate::budget::tic_budget_error(
+                    "aplicado",
+                    ram_budget_mb,
+                    &plan,
+                ));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Plan de presupuesto del estado de controles actual.
+    pub fn current_tic_budget(
+        &self,
+        ctx: usize,
+        expert_cache_mb: usize,
+        ram_budget_mb: usize,
+    ) -> Result<crate::budget::TicBudget> {
+        Ok(self
+            .plan_for_state(&self.tic_state(), ctx, expert_cache_mb, ram_budget_mb)?
+            .0)
+    }
+
+    /// Bytes activos por token del manifiesto con el estado de controles
+    /// vigente (`None` si el contenedor no trae manifiesto).
+    pub fn effective_active_bytes(&self) -> Result<Option<u64>> {
+        Ok(self
+            .plan_for_state(&self.tic_state(), 0, 0, 0)?
+            .1
+            .map(|b| b.total))
+    }
+
+    fn log_control_event(&self, target: &str, state: &str, action: String) {
+        self.tic_control_actions
+            .set(self.tic_control_actions.get() + 1);
+        if let Some(log) = self.operator_log.borrow().as_ref() {
+            let event = OperatorEvent {
+                ts_ms: crate::operators::unix_ms(),
+                operator: "tic-control".to_string(),
+                target: target.to_string(),
+                tics_per_s: 0.0,
+                state: state.to_string(),
+                action,
+                rss_bytes: rss_bytes(),
+            };
+            let _ = log.write(&event);
+        }
+    }
+
+    fn madvise_abs(&self, part_idx: usize, offset: usize, len: usize, advice: i32) -> u64 {
+        let page = PAGE_SIZE as usize;
+        let Some(part) = self.parts.get(part_idx) else {
+            return 0;
+        };
+        let start = part.payload_offset + offset;
+        let aligned = start & !(page - 1);
+        let end = (start + len + page - 1) & !(page - 1);
+        if end <= aligned {
+            return 0;
+        }
+        let ptr = unsafe { part.mmap.as_ptr().add(aligned) as *mut std::ffi::c_void };
+        if unsafe { madvise_range(ptr, end - aligned, advice) } == 0 {
+            (end - aligned) as u64
+        } else {
+            0
+        }
+    }
+
+    fn madvise_tensor(&self, name: &str, advice: i32) -> u64 {
+        match self.tensor_info(name) {
+            Ok(t) => self.madvise_abs(t.part, t.offset as usize, t.nbytes as usize, advice),
+            Err(_) => 0,
+        }
+    }
+
+    fn madvise_layer_all(&self, layer: usize, advice: i32) -> u64 {
+        self.tensors
+            .values()
+            .filter(|t| tensor_layer(&t.name) == Some(layer))
+            .map(|t| self.madvise_abs(t.part, t.offset as usize, t.nbytes as usize, advice))
+            .sum()
+    }
+
     /// (nanosegundos, llamadas) acumulados en `matvec`/`matvec_slice` cuando
     /// `CABRITA_PROFILE` está definido.
     pub fn profile_matvec(&self) -> (u64, u64, u64, u64, u64) {
@@ -1309,6 +2053,9 @@ impl OlmoeModel {
     /// Despliega o suelta las páginas de todos los subparámetros (expertos)
     /// de una capa. Devuelve los bytes afectados.
     fn madvise_layer_experts(&self, layer: usize, advice: i32) -> u64 {
+        if advice == MADV_DONTNEED && self.experts_frozen() {
+            return 0;
+        }
         let page = PAGE_SIZE as usize;
         let mut touched = 0u64;
         for (part_idx, offset, len) in self.expert_ranges(layer) {
@@ -1430,6 +2177,9 @@ impl OlmoeModel {
     /// Marca `(layer, expert)` como usado y suelta los expertos más antiguos
     /// si el presupuesto se desborda.
     fn touch_expert(&self, layer: usize, expert: usize) {
+        if self.experts_frozen() {
+            return;
+        }
         if !self.expert_cache.borrow().enabled() {
             return;
         }
@@ -1748,6 +2498,9 @@ impl OlmoeModel {
             self.tick_tics();
         }
         for layer in 0..self.cfg.layers {
+            if !self.layer_enabled(layer) {
+                continue;
+            }
             self.layer_forward_batch(layer, &mut h, start_pos, n, cache)?;
             if self.gptoss.is_some() && stream_layers() && !self.expert_cache.borrow().enabled() {
                 self.madvise_layer_experts(layer, MADV_DONTNEED);
@@ -1773,6 +2526,9 @@ impl OlmoeModel {
         let pos = cache.len;
         let mut h = self.embedding(token)?;
         for layer in 0..self.cfg.layers {
+            if !self.layer_enabled(layer) {
+                continue;
+            }
             h = self.layer_forward(layer, &h, pos, cache)?;
             // Streaming por bloques: en gpt-oss cada capa se procesa y sus
             // expertos se sueltan antes de pasar a la siguiente, de modo que
@@ -2241,7 +2997,7 @@ impl OlmoeModel {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.cmp(&b))
         });
-        let k = self.cfg.top_k.min(order.len());
+        let k = self.effective_moe_k(order.len());
 
         if let Some(usage) = self.usage.borrow_mut().as_mut() {
             for &e in &order[..k] {
@@ -2310,7 +3066,7 @@ impl OlmoeModel {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.cmp(&b))
         });
-        let k = self.cfg.top_k.min(order.len());
+        let k = self.effective_moe_k(order.len());
 
         if let Some(usage) = self.usage.borrow_mut().as_mut() {
             for &e in &order[..k] {
@@ -2398,7 +3154,7 @@ impl OlmoeModel {
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then(a.cmp(&b))
                 });
-                let k = self.cfg.top_k.min(order.len());
+                let k = self.effective_moe_k(order.len());
                 if let Some(u) = usage.as_mut() {
                     for &e in &order[..k] {
                         u[layer][e] += 1;
@@ -2415,7 +3171,7 @@ impl OlmoeModel {
                 weights.push(w);
             }
         }
-        let k = self.cfg.top_k.min(experts);
+        let k = self.effective_moe_k(experts);
         self.apply_tics(layer, n * k);
 
         // Asignaciones por experto: (token, slot dentro del top-k).
@@ -2549,7 +3305,7 @@ impl OlmoeModel {
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then(a.cmp(&b))
                 });
-                let k = self.cfg.top_k.min(order.len());
+                let k = self.effective_moe_k(order.len());
                 if let Some(u) = usage.as_mut() {
                     for &e in &order[..k] {
                         u[layer][e] += 1;
@@ -2568,7 +3324,7 @@ impl OlmoeModel {
                 weights.push(w);
             }
         }
-        let k = self.cfg.top_k.min(experts);
+        let k = self.effective_moe_k(experts);
         self.apply_tics(layer, n * k);
 
         let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); experts];
@@ -2911,6 +3667,24 @@ fn attention_heads_sinks(
         }
     }
     attn
+}
+
+/// Capa `L` de un tensor `blk.L.*`; `None` para embedding, salida, etc.
+pub(crate) fn tensor_layer(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let (num, _) = rest.split_once('.')?;
+    num.parse::<usize>().ok()
+}
+
+/// `true` si la capa se ejecuta con la partición de grupos apagados del estado.
+pub(crate) fn state_layer_enabled(layers: usize, state: &TicState, layer: usize) -> bool {
+    match &state.layer_groups {
+        Some(lg) if lg.groups > 0 => {
+            let g = crate::operators::layer_group_of(layer, layers, lg.groups);
+            !lg.off.contains(&g)
+        }
+        _ => true,
+    }
 }
 
 /// Memoria residente actual del proceso (VmRSS).

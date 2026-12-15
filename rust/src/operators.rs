@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::TensorInfo;
@@ -208,6 +208,153 @@ impl TicsTracker {
     }
 }
 
+/// Controles de arquitectura y presupuesto de F5.4. Actúan sobre subárboles
+/// de subparámetros (expertos, roles densos o grupos contiguos de capas) y
+/// solo cambian el estado de ejecución: los pesos del contenedor no se tocan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TicControl {
+    /// Limita los expertos activos por capa (`top_k` efectivo).
+    CapExperts { per_layer: usize },
+    /// Congela un subárbol: id de `densities.subtrees` (F5.2) o rol/afinidad.
+    FreezeSubtree { subtree: String },
+    /// Enciende o apaga un grupo de capas contiguo (`0..groups-1`).
+    LayerGroup {
+        groups: usize,
+        group: usize,
+        on: bool,
+    },
+}
+
+impl TicControl {
+    /// Etiqueta legible y estable para mensajes y logs.
+    pub fn label(&self) -> String {
+        match self {
+            TicControl::CapExperts { per_layer } => {
+                format!("limitar expertos a {per_layer} por capa")
+            }
+            TicControl::FreezeSubtree { subtree } => {
+                format!("congelar subárbol '{subtree}'")
+            }
+            TicControl::LayerGroup { groups, group, on } => format!(
+                "{} grupo de capas {group}/{groups}",
+                if *on { "encender" } else { "apagar" }
+            ),
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TicControl::CapExperts { .. } => "cap-experts",
+            TicControl::FreezeSubtree { .. } => "freeze-subtree",
+            TicControl::LayerGroup { .. } => "layer-group",
+        }
+    }
+}
+
+/// Grupo contiguo (`0..groups-1`) al que pertenece una capa.
+pub fn layer_group_of(layer: usize, layers: usize, groups: usize) -> usize {
+    if layers == 0 || groups == 0 {
+        return 0;
+    }
+    (layer * groups / layers).min(groups - 1)
+}
+
+/// Subárbol congelado resuelto contra la cabecera (y el mapa `.subs` v2 si
+/// existe). Los bytes son los del payload; no se copian ni reescriben.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FrozenSubtree {
+    pub name: String,
+    pub roles: Vec<String>,
+    /// Código `p_p` si el nombre es un subárbol de densidad F5.2.
+    pub density: Option<String>,
+    pub densities: Vec<String>,
+    pub tensors: usize,
+    pub subs: usize,
+    pub bytes: u64,
+    /// Bytes de tensores con rol `expert` (se reservan dentro de la caché).
+    pub expert_bytes: u64,
+    /// Bytes de tensores de otros roles (residente fijo adicional).
+    pub other_bytes: u64,
+    pub layers: Vec<usize>,
+    /// Entradas del mapa de ejecución `.subs` v2 que caen en el subárbol.
+    pub map_entries: usize,
+    pub load_order_min: Option<u32>,
+    pub load_order_max: Option<u32>,
+    pub affinities: Vec<String>,
+}
+
+/// Partición vigente de capas en `groups` grupos contiguos y cuáles están
+/// apagados. Un grupo apagado no ejecuta sus capas y sus páginas se sueltan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LayerGroupsState {
+    pub groups: usize,
+    pub off: Vec<usize>,
+}
+
+/// Estado de ejecución de los controles F5.4. `Default` es el estado sin
+/// tics de arquitectura (modelo completo).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TicState {
+    pub cap_experts: Option<usize>,
+    pub frozen: Vec<FrozenSubtree>,
+    pub layer_groups: Option<LayerGroupsState>,
+}
+
+impl TicState {
+    pub fn is_default(&self) -> bool {
+        self.cap_experts.is_none() && self.frozen.is_empty() && self.layer_groups.is_none()
+    }
+
+    pub fn frozen_expert_bytes(&self) -> u64 {
+        self.frozen.iter().map(|f| f.expert_bytes).sum()
+    }
+
+    pub fn frozen_other_bytes(&self) -> u64 {
+        self.frozen.iter().map(|f| f.other_bytes).sum()
+    }
+
+    pub fn frozen_roles(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in &self.frozen {
+            for r in &f.roles {
+                if !out.contains(r) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Entrada del mapa de ejecución `.subs` v2 retenida por el runtime para
+/// validar los controles por subárbol (F5.3 → F5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionMapEntry {
+    pub tensor: String,
+    pub index: u32,
+    pub role: String,
+    pub affinity: String,
+    #[serde(default)]
+    pub density: Option<String>,
+    pub load_order: u32,
+    pub nbytes: u64,
+}
+
+/// Resultado de aplicar o revertir un control F5.4.
+#[derive(Debug, Clone, Serialize)]
+pub struct TicReport {
+    pub control: TicControl,
+    /// `apply` o `revert`.
+    pub action: &'static str,
+    pub changed: bool,
+    pub bytes_advised: u64,
+    pub state: TicState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::budget::TicBudget>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OperatorEvent {
     pub ts_ms: u64,
@@ -300,7 +447,7 @@ pub fn read_log(path: impl AsRef<Path>) -> Result<Vec<serde_json::Value>> {
     Ok(out)
 }
 
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

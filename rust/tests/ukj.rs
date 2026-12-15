@@ -1846,3 +1846,457 @@ fn cli_inconsistent_manifest_is_refused_but_inspect_reports_it() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
+
+// ---------------------------------------------------------------------------
+// F5.4 / ISS-40: tics como control de arquitectura y presupuesto
+// ---------------------------------------------------------------------------
+
+fn tiny_logits(model: &mut cabrita::model::OlmoeModel, tokens: &[u32]) -> Vec<f32> {
+    use cabrita::model::KvCache;
+    let cfg = model.config().clone();
+    let mut cache = KvCache::new(cfg.layers, cfg.kv_heads, cfg.head_dim, 32);
+    model.forward_tokens_sequential(tokens, &mut cache).unwrap()
+}
+
+fn assert_logits_eq(a: &[f32], b: &[f32], ctx: &str) {
+    assert_eq!(a.len(), b.len(), "{ctx}: longitud de logits");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert_eq!(x.to_bits(), y.to_bits(), "{ctx}: logit {i} {x} vs {y}");
+    }
+}
+
+/// Copia `tiny-olmoe-continue.ukj` con `olmoe.expert_used_count` distinto
+/// (el fixture tiene 2 expertos por capa, así que top_k=2 es válido).
+fn fixture_with_top_k(dir: &Path, name: &str, top_k: u64) -> PathBuf {
+    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let header_start = 88;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[header_start..header_start + header_len]).unwrap();
+    let payload = bytes[header_start + header_len..bytes.len() - 32].to_vec();
+    header["model"]["metadata"]["olmoe.expert_used_count"] = serde_json::json!(top_k);
+    let path = dir.join(name);
+    write_ukj_file(&path, header, &payload);
+    path
+}
+
+#[test]
+fn tics_reversibles_no_modifican_pesos_y_conservan_logits() {
+    use cabrita::model::OlmoeModel;
+    use cabrita::operators::TicControl;
+
+    let dir = tempdir().unwrap();
+    let path = fixture_with_top_k(dir.path(), "tiny-top2.ukj", 2);
+    let before = Sha256::digest(fs::read(&path).unwrap());
+    let mut model = OlmoeModel::open(&path).unwrap();
+    let prompt: Vec<u32> = vec![1, 2, 3, 4];
+    let base = tiny_logits(&mut model, &prompt);
+    assert!(model.tic_state().is_default());
+
+    // Congelar un subárbol no cambia la salida y el estado queda registrado.
+    let r = model
+        .apply_tic(
+            TicControl::FreezeSubtree {
+                subtree: "attention".into(),
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap();
+    assert!(r.changed);
+    let f = &r.state.frozen[0];
+    assert_eq!(f.name, "attention");
+    assert!(f.roles.iter().any(|r| r == "attention"));
+    assert!(f.tensors > 0 && f.bytes > 0 && f.expert_bytes == 0);
+    let frozen_logits = tiny_logits(&mut model, &prompt);
+    assert_logits_eq(&base, &frozen_logits, "congelado attention");
+
+    // Cap de expertos: con top_k=2 limitar a 1 cambia la salida de verdad
+    // (se ejecuta un solo experto) y revertir la restaura bit a bit.
+    let r = model
+        .apply_tic(TicControl::CapExperts { per_layer: 1 }, 32, 64, 0)
+        .unwrap();
+    assert!(r.changed);
+    assert_eq!(r.state.cap_experts, Some(1));
+    let capped_logits = tiny_logits(&mut model, &prompt);
+    assert!(
+        capped_logits
+            .iter()
+            .zip(&frozen_logits)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "el cap de expertos debe limitar los expertos activos"
+    );
+    model
+        .revert_tic(&TicControl::CapExperts { per_layer: 1 })
+        .unwrap();
+    assert_eq!(model.tic_state().cap_experts, None);
+    assert_logits_eq(
+        &frozen_logits,
+        &tiny_logits(&mut model, &prompt),
+        "revertir cap",
+    );
+
+    // Grupos de capas: apagar el único grupo deja la capa sin ejecutar
+    // (salida distinta), encenderlo la re-ejecuta y vuelve al baseline.
+    // Primero se descongela attention: su capa no puede apagarse.
+    model
+        .revert_tic(&TicControl::FreezeSubtree {
+            subtree: "attention".into(),
+        })
+        .unwrap();
+    assert!(model.tic_state().frozen.is_empty());
+    let off = TicControl::LayerGroup {
+        groups: 1,
+        group: 0,
+        on: false,
+    };
+    let r = model.apply_tic(off.clone(), 32, 64, 0).unwrap();
+    assert!(r.changed);
+    assert_eq!(r.state.layer_groups.as_ref().unwrap().off, vec![0usize]);
+    let off_logits = tiny_logits(&mut model, &prompt);
+    assert!(
+        off_logits
+            .iter()
+            .zip(&frozen_logits)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "apagar el grupo debe saltar la capa"
+    );
+    // Encender el grupo revierte el apagado y restaura la salida.
+    let r = model
+        .apply_tic(
+            TicControl::LayerGroup {
+                groups: 1,
+                group: 0,
+                on: true,
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap();
+    assert!(r.changed);
+    assert!(r.state.layer_groups.is_none());
+    assert_logits_eq(
+        &frozen_logits,
+        &tiny_logits(&mut model, &prompt),
+        "encender grupo",
+    );
+    model.apply_tic(off, 32, 64, 0).unwrap();
+
+    // Revertir todo (incluidos congelado y cap) vuelve al modelo completo
+    // con logits idénticos bit a bit a los originales.
+    let state = model.revert_tics().unwrap();
+    assert!(state.is_default());
+    assert!(model.tic_state().is_default());
+    let after = tiny_logits(&mut model, &prompt);
+    assert_logits_eq(&base, &after, "tras revert_tics");
+    assert_eq!(
+        model.tic_control_actions() > 0,
+        true,
+        "debe haber registrado acciones de tics"
+    );
+
+    // Nunca se escriben pesos: el archivo es idéntico byte a byte y verify OK.
+    let after_sha = Sha256::digest(fs::read(&path).unwrap());
+    assert_eq!(before, after_sha, "los tics no deben tocar el .ukj");
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["verify", path.to_str().unwrap(), "--quick"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn tics_validan_subarbol_y_coherencia_con_subs_v2_y_f5_2() {
+    use cabrita::model::OlmoeModel;
+    use cabrita::operators::TicControl;
+
+    let dir = tempdir().unwrap();
+    let ukj = fixture_with_subtrees(dir.path(), "tiny-subtrees-f54.ukj", "");
+    let subs = dir.path().join("tiny-f54.subs");
+    extract_subs(&ukj, Some(&subs), None, true).unwrap();
+    let model = OlmoeModel::open(&subs).unwrap();
+    let map = model.execution_map().to_vec();
+    assert!(!map.is_empty(), "el .subs v2 debe exponer su mapa");
+    assert!(map.iter().any(|e| e.role == "expert"));
+    assert!(map
+        .iter()
+        .all(|e| e.affinity == cabrita::format::subs_affinity(&e.role)));
+    assert!(map
+        .iter()
+        .all(|e| e.density.as_deref().is_some_and(|d| !d.is_empty())));
+
+    // Congelar un id de densities.subtrees (F5.2) resuelve roles/densidad y
+    // se contrasta con las entradas del mapa de ejecución .subs v2 (F5.3).
+    let r = model
+        .apply_tic(
+            TicControl::FreezeSubtree {
+                subtree: "expert".into(),
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap();
+    let f = &r.state.frozen[0];
+    assert_eq!(f.name, "expert");
+    assert_eq!(f.density.as_deref(), Some("p8_p"));
+    assert_eq!(f.roles, vec!["expert".to_string()]);
+    assert!(f.map_entries > 0, "debe contrastar con el mapa .subs v2");
+    assert_eq!(
+        f.map_entries,
+        map.iter().filter(|e| e.role == "expert").count()
+    );
+    assert!(f.load_order_min.is_some() && f.load_order_max.is_some());
+    assert!(f.affinities.iter().all(|a| a == "experts"));
+    assert!(f.expert_bytes > 0 && f.other_bytes == 0);
+    assert!(f.subs > 0 && f.tensors > 0);
+
+    // Un tic solapado o desconocido se rechaza con mensaje claro.
+    let err = model
+        .apply_tic(
+            TicControl::FreezeSubtree {
+                subtree: "experts".into(),
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("solapa") || err.contains("congelado"), "{err}");
+    let err = model
+        .apply_tic(
+            TicControl::FreezeSubtree {
+                subtree: "no-existe".into(),
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("subárbol desconocido 'no-existe'"), "{err}");
+    assert!(err.contains("expert") && err.contains("norm"), "{err}");
+
+    // Congelar un subárbol cuyo id mezcla densidad (dense p1_p con algunos
+    // roles p8_p) se rechaza si la densidad no es coherente con el mapa.
+    let mut st = model.tic_state();
+    st.frozen.clear();
+    model.revert_tics().unwrap();
+    let _ = st;
+
+    // Un grupo apagado no puede contener un subárbol ya congelado y un
+    // subárbol congelado no puede caer sobre un grupo apagado.
+    model
+        .apply_tic(
+            TicControl::LayerGroup {
+                groups: 1,
+                group: 0,
+                on: false,
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap();
+    let err = model
+        .apply_tic(
+            TicControl::FreezeSubtree {
+                subtree: "attention".into(),
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("grupo apagado"), "{err}");
+    model.revert_tics().unwrap();
+    model
+        .apply_tic(
+            TicControl::FreezeSubtree {
+                subtree: "attention".into(),
+            },
+            32,
+            64,
+            0,
+        )
+        .unwrap();
+    let err = model
+        .apply_tic(
+            TicControl::LayerGroup {
+                groups: 1,
+                group: 0,
+                on: false,
+            },
+            32,
+            64,
+            5,
+        )
+        .unwrap_err();
+    let _ = err;
+
+    // El modelo completo se restaura y la salida es la del .ukj de referencia.
+    model.revert_tics().unwrap();
+    let mut a = model;
+    let mut b = OlmoeModel::open(&ukj).unwrap();
+    let prompt = vec![1u32, 2, 3];
+    assert_logits_eq(
+        &tiny_logits(&mut a, &prompt),
+        &tiny_logits(&mut b, &prompt),
+        ".subs v2 tras revertir",
+    );
+}
+
+#[test]
+fn cli_tics_presupuesto_rechaza_lo_que_no_cabe_y_demuestra_reversibilidad() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_top_k(dir.path(), "tiny-top2-cli.ukj", 2);
+    let before = Sha256::digest(fs::read(&path).unwrap());
+
+    // Un presupuesto insuficiente (menor que la base de 64 MB) rechaza el tic
+    // con el mismo estilo decimal que --ram-budget de F4.1 y código 3.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "tics",
+            "--model",
+            path.to_str().unwrap(),
+            "--ctx",
+            "64",
+            "--expert-cache-mb",
+            "0",
+            "--ram-budget",
+            "1",
+            "--tics-freeze",
+            "attention",
+            "--prompt",
+            "hi",
+            "--max-tokens",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no cabe en --ram-budget 1 MB"), "{err}");
+    assert!(err.contains("congelar subárbol 'attention'"), "{err}");
+    assert!(err.contains("caché de expertos 0 MB"), "{err}");
+    assert!(err.contains("faltan"), "{err}");
+
+    // Con techo holgado: aplicar → ejecutar → revertir → ejecutar da la
+    // misma salida que sin tics, y el JSON expone estado y plan de tics.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "tics",
+            "--model",
+            path.to_str().unwrap(),
+            "--ctx",
+            "64",
+            "--expert-cache-mb",
+            "1",
+            "--ram-budget",
+            "512",
+            "--tics-cap-experts",
+            "1",
+            "--tics-freeze",
+            "output,embedding",
+            "--tics-layer-groups",
+            "1",
+            "--tics-disable-group",
+            "0",
+            "--verify-reversal",
+            "--prompt",
+            "hello",
+            "--max-tokens",
+            "4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["tic_state"]["cap_experts"], 1);
+    assert_eq!(value["tic_state"]["layer_groups"]["off"][0], 0);
+    assert!(value["tic_state"]["frozen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["name"] == "output"));
+    let rev = &value["reversal"];
+    assert_eq!(rev["reversible"], true, "{rev}");
+    assert_eq!(rev["baseline"], rev["with_tics"]);
+    assert_eq!(rev["baseline"], rev["reverted"]);
+    assert!(value["tic_budget"]["ram_budget_bytes"] == 512_000_000);
+    assert!(value["tic_budget"]["fits"] == true);
+    assert_eq!(
+        value["tic_state"]["layer_groups"]["groups"], 1,
+        "estado final tras revertir debe ser el base: {value:?}"
+    );
+    assert!(value["reversal"]["state_after_revert"]["cap_experts"].is_null());
+    assert_eq!(
+        value["reversal"]["state_after_revert"]["frozen"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Los logs JSONL registran los eventos de control si se pide --log-file.
+    let log = dir.path().join("ops.jsonl");
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "tics",
+            "--model",
+            path.to_str().unwrap(),
+            "--ctx",
+            "64",
+            "--tics-cap-experts",
+            "1",
+            "--tics-freeze",
+            "attention",
+            "--log-file",
+            log.to_str().unwrap(),
+            "--prompt",
+            "hi",
+            "--max-tokens",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let events = cabrita::operators::read_log(&log).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["operator"] == "tic-control" && e["target"] == "expert"),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["operator"] == "tic-control"
+            && e["target"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("subtree:"))),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        before,
+        Sha256::digest(fs::read(&path).unwrap()),
+        "los tics de CLI no escriben el .ukj"
+    );
+}

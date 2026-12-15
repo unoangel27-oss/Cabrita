@@ -1,0 +1,470 @@
+{
+  "issue": "ISS-40 · F5.4 · tics como control de arquitectura y presupuesto",
+  "date": "2026-12-15",
+  "hardware": {
+    "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
+    "cores": "16",
+    "ram_gb": 13.5,
+    "disk": "NVMe",
+    "os": "Linux-6.14.0-37-generic-x86_64-with-glibc2.39"
+  },
+  "binary": "rust/target/release/cabrita (release, backend cpu)",
+  "model": {
+    "ukj": "out/olmoe-q2_k-p8_p.ukj",
+    "ukj_bytes": 2562329332,
+    "payload_bytes": 2560980992,
+    "layers": 16,
+    "experts": 64,
+    "top_k": 8,
+    "density": "p8_p",
+    "quant": "q2_k"
+  },
+  "command": "(cd /tmp && /home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita chat /home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj --no-memory --no-verify-payload --drop-page-cache --prompt hi --max-tokens 2 --temperature 0 --seed 42 --ctx 512 --expert-cache-mb 0 --no-stream --json) + flags del caso",
+  "protocol": "3 repeticiones por caso, en secuencia; --drop-page-cache (MADV_DONTNEED del .ukj) antes de cada una; --no-verify-payload para no leer el archivo completo al abrir; se ejecuta desde /tmp para que no haya worlds/olmoe.json y el router no enmascare expertos; RSS y pico RSS reportados por las métricas de cabrita (MB decimales de 1e6 B); prefill/decode medidos por cabrita",
+  "cases": {
+    "sin_tics": {
+      "flags": [],
+      "runs": [
+        {
+          "peak_rss_mb": 1377.337344,
+          "rss_mb": 1377.337344,
+          "prefill_ms": 7724.252249,
+          "decode_ms": 990.866166,
+          "response": "\nHello",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [],
+            "layer_groups": null
+          }
+        },
+        {
+          "peak_rss_mb": 1377.161216,
+          "rss_mb": 1377.161216,
+          "prefill_ms": 6612.353913,
+          "decode_ms": 953.403213,
+          "response": "\nHello",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [],
+            "layer_groups": null
+          }
+        },
+        {
+          "peak_rss_mb": 1378.013184,
+          "rss_mb": 1378.013184,
+          "prefill_ms": 6763.474548,
+          "decode_ms": 1117.092597,
+          "response": "\nHello",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [],
+            "layer_groups": null
+          }
+        }
+      ],
+      "summary": {
+        "peak_rss_mb": {
+          "n": 3,
+          "median": 1377.337344,
+          "min": 1377.161216,
+          "max": 1378.013184
+        },
+        "rss_mb": {
+          "n": 3,
+          "median": 1377.337344,
+          "min": 1377.161216,
+          "max": 1378.013184
+        },
+        "prefill_ms": {
+          "n": 3,
+          "median": 6763.474548,
+          "min": 6612.353913,
+          "max": 7724.252249
+        },
+        "decode_ms": {
+          "n": 3,
+          "median": 990.866166,
+          "min": 953.403213,
+          "max": 1117.092597
+        }
+      }
+    },
+    "cap_experts_1": {
+      "flags": [
+        "--tics-cap-experts",
+        "1"
+      ],
+      "runs": [
+        {
+          "peak_rss_mb": 567.54176,
+          "rss_mb": 567.54176,
+          "prefill_ms": 2509.096307,
+          "decode_ms": 386.629098,
+          "response": " the main",
+          "tic_state": {
+            "cap_experts": 1,
+            "frozen": [],
+            "layer_groups": null
+          }
+        },
+        {
+          "peak_rss_mb": 567.9104,
+          "rss_mb": 567.9104,
+          "prefill_ms": 2561.877587,
+          "decode_ms": 422.251638,
+          "response": " the main",
+          "tic_state": {
+            "cap_experts": 1,
+            "frozen": [],
+            "layer_groups": null
+          }
+        },
+        {
+          "peak_rss_mb": 567.640064,
+          "rss_mb": 567.640064,
+          "prefill_ms": 2539.861957,
+          "decode_ms": 473.115635,
+          "response": " the main",
+          "tic_state": {
+            "cap_experts": 1,
+            "frozen": [],
+            "layer_groups": null
+          }
+        }
+      ],
+      "summary": {
+        "peak_rss_mb": {
+          "n": 3,
+          "median": 567.640064,
+          "min": 567.54176,
+          "max": 567.9104
+        },
+        "rss_mb": {
+          "n": 3,
+          "median": 567.640064,
+          "min": 567.54176,
+          "max": 567.9104
+        },
+        "prefill_ms": {
+          "n": 3,
+          "median": 2539.861957,
+          "min": 2509.096307,
+          "max": 2561.877587
+        },
+        "decode_ms": {
+          "n": 3,
+          "median": 422.251638,
+          "min": 386.629098,
+          "max": 473.115635
+        }
+      },
+      "delta_vs_sin_tics": {
+        "peak_rss_mb": -809.69728,
+        "peak_rss_pct": -58.79,
+        "prefill_ms": -4223.612591,
+        "prefill_pct": -62.45
+      }
+    },
+    "layer_groups_2_off_0": {
+      "flags": [
+        "--tics-layer-groups",
+        "2",
+        "--tics-disable-group",
+        "0"
+      ],
+      "runs": [
+        {
+          "peak_rss_mb": 721.731584,
+          "rss_mb": 721.731584,
+          "prefill_ms": 3797.456514,
+          "decode_ms": 631.257572,
+          "response": " alleg alleg",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [],
+            "layer_groups": {
+              "groups": 2,
+              "off": [
+                0
+              ]
+            }
+          }
+        },
+        {
+          "peak_rss_mb": 722.948096,
+          "rss_mb": 722.948096,
+          "prefill_ms": 3676.770316,
+          "decode_ms": 500.130379,
+          "response": " alleg alleg",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [],
+            "layer_groups": {
+              "groups": 2,
+              "off": [
+                0
+              ]
+            }
+          }
+        },
+        {
+          "peak_rss_mb": 722.149376,
+          "rss_mb": 722.149376,
+          "prefill_ms": 3767.732524,
+          "decode_ms": 604.709844,
+          "response": " alleg alleg",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [],
+            "layer_groups": {
+              "groups": 2,
+              "off": [
+                0
+              ]
+            }
+          }
+        }
+      ],
+      "summary": {
+        "peak_rss_mb": {
+          "n": 3,
+          "median": 722.149376,
+          "min": 721.731584,
+          "max": 722.948096
+        },
+        "rss_mb": {
+          "n": 3,
+          "median": 722.149376,
+          "min": 721.731584,
+          "max": 722.948096
+        },
+        "prefill_ms": {
+          "n": 3,
+          "median": 3767.732524,
+          "min": 3676.770316,
+          "max": 3797.456514
+        },
+        "decode_ms": {
+          "n": 3,
+          "median": 604.709844,
+          "min": 500.130379,
+          "max": 631.257572
+        }
+      },
+      "delta_vs_sin_tics": {
+        "peak_rss_mb": -655.187968,
+        "peak_rss_pct": -47.57,
+        "prefill_ms": -2995.742024,
+        "prefill_pct": -44.29
+      }
+    },
+    "freeze_attention": {
+      "flags": [
+        "--tics-freeze",
+        "attention"
+      ],
+      "runs": [
+        {
+          "peak_rss_mb": 1376.54272,
+          "rss_mb": 1376.54272,
+          "prefill_ms": 6550.576585,
+          "decode_ms": 930.971419,
+          "response": "\nHello",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [
+              {
+                "affinities": [],
+                "bytes": 101711872,
+                "densities": [
+                  "p8_p"
+                ],
+                "density": null,
+                "expert_bytes": 0,
+                "layers": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15
+                ],
+                "load_order_max": null,
+                "load_order_min": null,
+                "map_entries": 0,
+                "name": "attention",
+                "other_bytes": 101711872,
+                "roles": [
+                  "attention"
+                ],
+                "subs": 512,
+                "tensors": 64
+              }
+            ],
+            "layer_groups": null
+          }
+        },
+        {
+          "peak_rss_mb": 1377.374208,
+          "rss_mb": 1377.374208,
+          "prefill_ms": 6578.646196,
+          "decode_ms": 998.86526,
+          "response": "\nHello",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [
+              {
+                "affinities": [],
+                "bytes": 101711872,
+                "densities": [
+                  "p8_p"
+                ],
+                "density": null,
+                "expert_bytes": 0,
+                "layers": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15
+                ],
+                "load_order_max": null,
+                "load_order_min": null,
+                "map_entries": 0,
+                "name": "attention",
+                "other_bytes": 101711872,
+                "roles": [
+                  "attention"
+                ],
+                "subs": 512,
+                "tensors": 64
+              }
+            ],
+            "layer_groups": null
+          }
+        },
+        {
+          "peak_rss_mb": 1377.5872,
+          "rss_mb": 1377.5872,
+          "prefill_ms": 6659.000908,
+          "decode_ms": 913.730881,
+          "response": "\nHello",
+          "tic_state": {
+            "cap_experts": null,
+            "frozen": [
+              {
+                "affinities": [],
+                "bytes": 101711872,
+                "densities": [
+                  "p8_p"
+                ],
+                "density": null,
+                "expert_bytes": 0,
+                "layers": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15
+                ],
+                "load_order_max": null,
+                "load_order_min": null,
+                "map_entries": 0,
+                "name": "attention",
+                "other_bytes": 101711872,
+                "roles": [
+                  "attention"
+                ],
+                "subs": 512,
+                "tensors": 64
+              }
+            ],
+            "layer_groups": null
+          }
+        }
+      ],
+      "summary": {
+        "peak_rss_mb": {
+          "n": 3,
+          "median": 1377.374208,
+          "min": 1376.54272,
+          "max": 1377.5872
+        },
+        "rss_mb": {
+          "n": 3,
+          "median": 1377.374208,
+          "min": 1376.54272,
+          "max": 1377.5872
+        },
+        "prefill_ms": {
+          "n": 3,
+          "median": 6578.646196,
+          "min": 6550.576585,
+          "max": 6659.000908
+        },
+        "decode_ms": {
+          "n": 3,
+          "median": 930.971419,
+          "min": 913.730881,
+          "max": 998.86526
+        }
+      },
+      "delta_vs_sin_tics": {
+        "peak_rss_mb": 0.036864,
+        "peak_rss_pct": 0.0,
+        "prefill_ms": -184.828352,
+        "prefill_pct": -2.73
+      }
+    }
+  },
+  "budget_rejection": {
+    "command": "(cd /tmp && /home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita chat /home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj --no-memory --no-verify-payload --ram-budget 512 --expert-cache-mb 256 --tics-freeze expert --prompt hi --max-tokens 1 --ctx 512 --no-stream)",
+    "exit_code": 3,
+    "stderr": "error: no cabe en --ram-budget 512 MB: faltan 2054 MB para el tic congelar subárbol 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado 2077 MB + KV 135 MB + activaciones 36 MB + base 64 MB)"
+  },
+  "verify": {
+    "tiny": {
+      "command": "rust/target/release/cabrita verify out/tiny-olmoe-subtrees.ukj",
+      "exit_code": 0,
+      "stdout": "OK · out/tiny-olmoe-subtrees.ukj"
+    },
+    "gpt_oss": {
+      "command": "rust/target/release/cabrita verify out/gpt-oss-20b-p8_p-manifest.ukj",
+      "exit_code": 0,
+      "stdout": "OK · out/gpt-oss-20b-p8_p-manifest.ukj"
+    }
+  },
+  "notes": "cap_experts_1 trunca el top-k efectivo de 8 a 1 experto por capa (cambia la salida, como corresponde a limitar expertos activos); layer_groups_2_off_0 apaga el grupo 0 (capas 0..7) y también cambia la salida; freeze_attention no cambia la salida ('Hello' idéntico) y mantiene el RSS en el baseline porque fija (MADV_WILLNEED, reserva en presupuesto) sin añadir ahorro. Todas las cifras son medidas; las variaciones de salida son esperadas y reversibles al revertir los tics (ver tests Rust)."
+}

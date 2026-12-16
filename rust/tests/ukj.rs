@@ -2389,3 +2389,359 @@ fn cli_verify_reversal_es_cierto_aunque_el_tic_cambie_la_salida() {
         "el .ukj no se escribe"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F5.5 · validador de esquema y puerta de calidad (CLI)
+// ---------------------------------------------------------------------------
+
+/// Copia `tiny-olmoe-continue.ukj` y le añade un manifiesto que describe el
+/// contenido real del fixture (1 capa · hidden 4 · vocab 260), con
+/// `active_bytes_per_token` declarado (`0` = no declarado).
+fn fixture_with_true_manifest(dir: &Path, name: &str, declared: u64) -> PathBuf {
+    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[88..88 + header_len]).unwrap();
+    let payload = bytes[88 + header_len..bytes.len() - 32].to_vec();
+    let quant = serde_json::json!({
+        "attn_q": "F32", "attn_k": "F32", "attn_v": "F32", "attn_o": "F32",
+        "expert_gate": "F32", "expert_up": "F32", "expert_down": "F32",
+        "router": "F32",
+    });
+    header["architecture"] = serde_json::json!({
+        "version": 1,
+        "kind": "moe",
+        "hidden": 4,
+        "layers": 1,
+        "heads": 1,
+        "kv_heads": 1,
+        "head_dim": 4,
+        "vocab": 260,
+        "context": 64,
+        "active_bytes_per_token": declared,
+        "quant_by_role": { "output": "F32", "embedding": "F32" },
+        "layer": [{
+            "index": 0,
+            "width": 4,
+            "attention": "full",
+            "window": null,
+            "experts": 2,
+            "top_k": 1,
+            "shared_experts": 0,
+            "intermediate": 4,
+            "expert_intermediate": 4,
+            "post_attention_norm": false,
+            "quant": quant,
+        }],
+    });
+    let path = dir.join(name);
+    write_ukj_file(&path, header, &payload);
+    path
+}
+
+/// Manifiesto que describe a otro modelo (2 capas · hidden 2880): el
+/// contenedor dice 1 capa / hidden 4.
+fn fixture_with_foreign_manifest(dir: &Path, name: &str) -> PathBuf {
+    let path = fixture_with_true_manifest(dir, name, 0);
+    let bytes = fs::read(&path).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[88..88 + header_len]).unwrap();
+    let payload = bytes[88 + header_len..bytes.len() - 32].to_vec();
+    header["architecture"]["layers"] = serde_json::json!(2);
+    header["architecture"]["hidden"] = serde_json::json!(2880);
+    // Segunda capa idéntica: el manifiesto debe ser coherente por dentro
+    // (si no, el hallazgo sería 104 de forma, no 203 de contenedor).
+    let mut second = header["architecture"]["layer"][0].clone();
+    second["index"] = serde_json::json!(1);
+    header["architecture"]["layer"] =
+        serde_json::json!([header["architecture"]["layer"][0].clone(), second]);
+    fs::remove_file(&path).unwrap();
+    write_ukj_file(&path, header, &payload);
+    path
+}
+
+/// Ejecuta el CLI y devuelve `(exit_code, stdout)`.
+fn run_cli(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn cli_schema_acepta_manifiesto_coherente() {
+    let dir = tempdir().unwrap();
+    // Medido con este fixture: la aritmética F5.1 calcula 4688 bytes/token.
+    let path = fixture_with_true_manifest(dir.path(), "true-manifest.ukj", 4688);
+
+    let (code, out) = run_cli(&["schema", path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], true, "{out}");
+    assert_eq!(v["present"], true, "{out}");
+    assert_eq!(v["errors"], 0, "{out}");
+    assert_eq!(v["declared_bytes_per_token"], 4688, "{out}");
+    assert_eq!(v["computed_bytes_per_token"], 4688, "{out}");
+}
+
+#[test]
+fn cli_schema_rechaza_manifiesto_de_otro_modelo() {
+    let dir = tempdir().unwrap();
+    let path = fixture_with_foreign_manifest(dir.path(), "foreign.ukj");
+
+    let (code, out) = run_cli(&["schema", path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "un manifiesto incoherente debe salir con 1: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], false, "{out}");
+    let codes: Vec<&str> = v["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"UKJ-SCHEMA-203"),
+        "debe nombrar manifiesto ≠ contenedor: {codes:?}"
+    );
+}
+
+#[test]
+fn cli_schema_detecta_bytes_declarados_distintos() {
+    let dir = tempdir().unwrap();
+    // De la mitad de lo que la aritmética calcula (4688).
+    let path = fixture_with_true_manifest(dir.path(), "wrong-bytes.ukj", 2344);
+
+    let (code, out) = run_cli(&["schema", path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let codes: Vec<&str> = v["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"UKJ-SCHEMA-201"),
+        "debe nombrar bytes declarados ≠ calculados: {codes:?}"
+    );
+    assert_eq!(v["declared_bytes_per_token"], 2344, "{out}");
+    assert_eq!(v["computed_bytes_per_token"], 4688, "{out}");
+}
+
+#[test]
+fn cli_schema_manifiesto_requerido_convierte_el_aviso_en_error() {
+    // El fixture sin manifiesto: F5.1 lo permite (aviso 001), pero
+    // --require-manifest lo convierte en error.
+    let bare = fixture("tiny-olmoe-continue.ukj");
+    let (code, out) = run_cli(&["schema", bare.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "sin la flag el aviso no rechaza: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], true, "{out}");
+    assert_eq!(v["warnings"], 1, "{out}");
+
+    let (code, out) = run_cli(&["schema", bare.to_str().unwrap(), "--require-manifest"]);
+    assert_eq!(code, 1, "con la flag el manifiesto es obligatorio: {out}");
+    assert!(out.contains("UKJ-SCHEMA-001"), "{out}");
+}
+
+#[test]
+fn cli_schema_con_techo_de_ram_decimal() {
+    let dir = tempdir().unwrap();
+    // Este manifiesto describe ~0.76 GB de pesos activos por token, así que
+    // un techo de 1 MB no lo puede cumplir.
+    let path = fixture_with_foreign_manifest(dir.path(), "budget.ukj");
+    let (code, out) = run_cli(&[
+        "schema",
+        path.to_str().unwrap(),
+        "--ram-budget",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let codes: Vec<&str> = v["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"UKJ-SCHEMA-207"),
+        "debe nombrar el techo de RAM: {codes:?}"
+    );
+    assert_eq!(v["ram_budget_mb"], 1, "{out}");
+
+    // Sin techo, el mismo manifiesto no aduce 207 (el 203 sigue ahí).
+    let (code, out) = run_cli(&["schema", path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let codes: Vec<&str> = v["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(!codes.contains(&"UKJ-SCHEMA-207"), "{codes:?}");
+}
+
+/// Corpus y QA usados por los tests de la puerta: texto corto y una pregunta
+/// cuya respuesta correcta es la primera opción.
+fn gate_inputs(dir: &Path) -> (PathBuf, PathBuf) {
+    let text = dir.join("corpus.txt");
+    fs::write(
+        &text,
+        "hola mundo, esto es una prueba de la puerta de calidad.\n",
+    )
+    .unwrap();
+    let qa = dir.join("qa.jsonl");
+    fs::write(
+        &qa,
+        "{\"prompt\":\"hola\",\"choices\":[\"mundo\",\"adios\"],\"answer\":\"mundo\"}\n",
+    )
+    .unwrap();
+    (text, qa)
+}
+
+#[test]
+fn cli_gate_acepta_al_candidato_que_supera_los_umbrales() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, qa) = gate_inputs(dir.path());
+
+    // Perplejidad medida de este fixture con este corpus: 259.8877.
+    let (code, out) = run_cli(&[
+        "gate",
+        model.to_str().unwrap(),
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        model.to_str().unwrap(),
+        "--qa",
+        qa.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--perplexity-max",
+        "400",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "debe aceptar: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "accepted", "{out}");
+    assert_eq!(v["schema"]["ok"], true, "{out}");
+    let by_name = |n: &str| -> f64 {
+        v["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == n)
+            .unwrap()["value"]
+            .as_f64()
+            .unwrap()
+    };
+    let ppl = by_name("perplexity");
+    assert!((ppl - 259.8877).abs() < 0.01, "perplejidad medida: {ppl}");
+    assert_eq!(by_name("top1"), 1.0, "el maestro es él mismo");
+    assert_eq!(by_name("qa"), 1.0, "{out}");
+    assert_eq!(v["tokens"], 55, "{out}");
+}
+
+#[test]
+fn cli_gate_rechaza_por_perplejidad_y_nombra_el_umbral() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, qa) = gate_inputs(dir.path());
+
+    let (code, out) = run_cli(&[
+        "gate",
+        model.to_str().unwrap(),
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        model.to_str().unwrap(),
+        "--qa",
+        qa.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--perplexity-max",
+        "30",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "debe rechazar: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "rejected", "{out}");
+    assert_eq!(v["executed"], true, "sí se midió, no es rechazo de esquema");
+    assert!(
+        v["candidate"]
+            .as_str()
+            .unwrap()
+            .contains("tiny-olmoe-continue.ukj"),
+        "la fuente del rechazo debe nombrar al candidato: {out}"
+    );
+    let fail: Vec<&serde_json::Value> = v["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["pass"] == false)
+        .collect();
+    assert_eq!(fail[0]["name"], "perplexity", "{out}");
+    assert_eq!(fail[0]["threshold"], 30.0, "{out}");
+    let value = fail[0]["value"].as_f64().unwrap();
+    assert!(
+        (value - 259.8877).abs() < 0.01,
+        "la medida debe reproducirse: {value}"
+    );
+}
+
+#[test]
+fn cli_gate_rechaza_antes_de_medir_si_el_esquema_falla() {
+    let dir = tempdir().unwrap();
+    let bad = fixture_with_foreign_manifest(dir.path(), "foreign.ukj");
+    let (text, _) = gate_inputs(dir.path());
+
+    let (code, out) = run_cli(&[
+        "gate",
+        bad.to_str().unwrap(),
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        bad.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "rejected", "{out}");
+    assert_eq!(
+        v["executed"], false,
+        "un esquema inválido no se llega a medir: {out}"
+    );
+    assert_eq!(v["metrics"].as_array().unwrap().len(), 3, "{out}");
+    let codes: Vec<&str> = v["schema"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"UKJ-SCHEMA-203"), "{codes:?}");
+}
+
+#[test]
+fn cli_gate_sin_maestro_es_error_de_uso() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, _) = gate_inputs(dir.path());
+
+    let (code, _) = run_cli(&[
+        "gate",
+        model.to_str().unwrap(),
+        "--text",
+        text.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "clap exige --master o --ids");
+}

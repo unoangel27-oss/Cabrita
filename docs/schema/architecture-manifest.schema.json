@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ukj-cabrita.local/schema/architecture-manifest.schema.json",
+  "title": "UKJ architecture manifest (F5.1)",
+  "description": "Shape of the optional `architecture` object embedded in a .ukj header. This file is the declarative mirror of the normative validator in rust/src/schema.rs; the Rust validator owns the semantics (GGML byte arithmetic, container cross-checks, F5.2 subtrees, .subs v2, decimal RAM budget) that JSON Schema cannot express. When the two disagree, the Rust validator wins and this file is the bug. Field requirements here mirror ROOT_REQUIRED in rust/src/schema.rs exactly; `version` is optional (default 1) and a newer value only warns with UKJ-SCHEMA-106.",
+  "type": "object",
+  "required": ["kind", "hidden", "layers", "heads", "head_dim", "vocab", "active_bytes_per_token", "layer"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "description": "Manifest schema version. Only 1 is implemented; the validator warns (UKJ-SCHEMA-106) instead of failing on a newer one.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "kind": {
+      "description": "moe = routed experts, dense = no experts.",
+      "type": "string",
+      "enum": ["moe", "dense"]
+    },
+    "hidden": {
+      "description": "Model width in elements. Must be > 0.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "layers": {
+      "description": "Number of blocks. Must equal the number of blk.N tensors in the container (UKJ-SCHEMA-203) and the length of `layer` (UKJ-SCHEMA-104).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "heads": {
+      "description": "Query heads. Must be > 0.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "kv_heads": {
+      "description": "Key/value heads for GQA. 0 is read as 1 by the byte arithmetic.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "head_dim": {
+      "description": "Head width in elements. Must be > 0.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "vocab": {
+      "description": "Vocabulary size; drives output and embedding bytes.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "context": {
+      "description": "Declared context length in tokens.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "active_bytes_per_token": {
+      "description": "Declared ceiling of active weight bytes per token. 0 means 'not declared' and skips the consistency check; otherwise it must match the recomputation within 1 % (floor 64 bytes) or the model is refused with UKJ-SCHEMA-201.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "quant_by_role": {
+      "description": "Quantization of the roles outside the blocks. Roles not listed default to F32.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "output": { "$ref": "#/$defs/quant" },
+        "embedding": { "$ref": "#/$defs/quant" }
+      }
+    },
+    "density_by_role": {
+      "description": "Resolved p_p density per architectural role (F5.2). Must agree with densities.subtrees in the same header (UKJ-SCHEMA-204) and with each tensor's density (UKJ-SCHEMA-205).",
+      "type": "object",
+      "additionalProperties": false,
+      "propertyNames": {
+        "enum": ["expert", "attention", "router", "shared", "embedding", "output", "norm", "other"]
+      },
+      "patternProperties": {
+        ".*": { "$ref": "#/$defs/density" }
+      }
+    },
+    "layer": {
+      "description": "One entry per block, in order.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/layer" }
+    }
+  },
+  "$defs": {
+    "quant": {
+      "description": "GGML quantization code known to the byte arithmetic (arch::quant_fraction). The list is the single source shared with UKJ-SCHEMA-202.",
+      "type": "string",
+      "enum": [
+        "F32", "F16", "BF16", "I8", "I16", "I32", "I64", "F64",
+        "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q8_1",
+        "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "Q3_K_S",
+        "MXFP4",
+        "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS",
+        "IQ2_XS", "IQ2_S", "IQ2_XXS", "IQ1_S", "IQ1_M"
+      ]
+    },
+    "density": {
+      "description": "Canonical p_p density code: p subparameters per tensor. Only p1_p…p8_p are accepted (UKJ-SCHEMA-103); F5.2's parse_density also understands the alias p_p and the experimental p9_p…p12_p, but the published schema refuses them on purpose so candidates stay portable.",
+      "type": "string",
+      "pattern": "^p([1-8])_p$"
+    },
+    "layer": {
+      "type": "object",
+      "required": ["index", "width", "attention", "experts", "top_k", "intermediate", "quant"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": { "attention": { "const": "sliding" } },
+            "required": ["attention"]
+          },
+          "then": {
+            "required": ["window"],
+            "properties": { "window": { "type": "integer", "minimum": 1 } }
+          }
+        }
+      ],
+      "properties": {
+        "index": {
+          "description": "0-based block position; must equal its array position (UKJ-SCHEMA-104).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "width": {
+          "description": "Layer width (usually `hidden`).",
+          "type": "integer",
+          "minimum": 1
+        },
+        "attention": {
+          "type": "string",
+          "enum": ["full", "sliding"]
+        },
+        "window": {
+          "description": "Sliding-window size. Required and >= 1 when attention is sliding (UKJ-SCHEMA-101/105); null on `full` layers, which the converter writes and the validator accepts.",
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "experts": {
+          "description": "Routed experts in this block; 0 for a dense block.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "top_k": {
+          "description": "Experts active per token. 0 with experts > 0 means the model declares experts but activates none, which is consistent on both sides of the byte arithmetic.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "shared_experts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "intermediate": {
+          "description": "FFN width of the dense/shared expert.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "expert_intermediate": {
+          "description": "FFN width of each routed expert; 0 falls back to `intermediate`.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "post_attention_norm": {
+          "type": "boolean"
+        },
+        "quant": {
+          "description": "Quantization per role inside the block. Roles not listed default to F32.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "attn_q": { "$ref": "#/$defs/quant" },
+            "attn_k": { "$ref": "#/$defs/quant" },
+            "attn_v": { "$ref": "#/$defs/quant" },
+            "attn_o": { "$ref": "#/$defs/quant" },
+            "expert_gate": { "$ref": "#/$defs/quant" },
+            "expert_up": { "$ref": "#/$defs/quant" },
+            "expert_down": { "$ref": "#/$defs/quant" },
+            "shared_gate": { "$ref": "#/$defs/quant" },
+            "shared_up": { "$ref": "#/$defs/quant" },
+            "shared_down": { "$ref": "#/$defs/quant" },
+            "router": { "$ref": "#/$defs/quant" }
+          }
+        }
+      }
+    }
+  }
+}

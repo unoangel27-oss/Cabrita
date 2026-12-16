@@ -628,7 +628,13 @@ pub fn validate_header(header: &Header, payload_len: u64) -> Result<()> {
 /// Rol → (subárbol, densidad) que lo posee. Los selectores de rol exacto
 /// ganan sobre los grupos `dense`/`experts`; dos subárboles con la misma
 /// especificidad sobre un rol son un error.
-fn subtree_owners(header: &Header) -> Result<std::collections::HashMap<&str, (&str, &str)>> {
+/// Resuelve qué subárbol (F5.2) cubre cada rol arquitectónico y con qué
+/// código de densidad, aplicando la precedencia de selectores (los roles
+/// concretos ganan a los grupos `experts`/`dense`).
+///
+/// Público para que el validador F5.5 (`schema.rs`) lea la misma relación
+/// que `validate_subtrees` valida al abrir; no debe reimplementarse fuera.
+pub fn subtree_owners(header: &Header) -> Result<std::collections::HashMap<&str, (&str, &str)>> {
     let mut candidates: std::collections::HashMap<&str, Vec<(u8, &str, &str)>> =
         std::collections::HashMap::new();
     let mut ids: HashSet<&str> = HashSet::new();

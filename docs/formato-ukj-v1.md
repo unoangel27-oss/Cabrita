@@ -169,6 +169,38 @@ The runtime recomputes `active_bytes_per_token` from the same fields (block byte
 
 `architecture.density_by_role` records the resolved role → density map. The header is rejected if a tensor of a covered role does not carry the subtree density, if the counts disagree, or if the manifest and the subtree contradict each other. Without `subtrees`, density stays per tensor as before. Implementation and measurements: `docs/fase5-manifiesto-arquitectura.md`.
 
+### Architecture schema and quality gate (F5.5)
+
+Two artifacts validate a candidate before anyone spends tokens on it:
+
+1. **Declarative mirror** (for editors, CI and other languages): [`docs/schema/architecture-manifest.schema.json`](schema/architecture-manifest.schema.json), JSON Schema draft 2020-12. It mirrors the root/layer/quant property sets, the enum of known quants and the density pattern of the validator; a unit test (`espejo_json_y_validador_no_divergen`) reads the file and fails if the two ever drift apart.
+2. **Normative validator + gate** (Rust): `rust/src/schema.rs` and `rust/src/gate.rs`, driven by `cabrita schema` and `cabrita gate`. When the JSON mirror and the code disagree, **the Rust validator wins**.
+
+`cabrita schema <file>` validates the embedded manifest with stable codes:
+
+| Code | Meaning | Severity |
+|---|---|---|
+| `UKJ-SCHEMA-001` | manifest absent (F5.1 allows it) | warning, error with `--require-manifest` |
+| `UKJ-SCHEMA-101` | required field missing | error |
+| `UKJ-SCHEMA-102` | wrong type | error |
+| `UKJ-SCHEMA-103` | enum/pattern violation (unknown property, bad `kind`, bad density) | error |
+| `UKJ-SCHEMA-104` | shape (`layers` ≠ `layer` length, misaligned `index`) | error |
+| `UKJ-SCHEMA-105` | out-of-range value (zero `hidden`, `window` required for `sliding`) | error |
+| `UKJ-SCHEMA-106` | manifest `version` newer than supported | warning |
+| `UKJ-SCHEMA-201` | declared `active_bytes_per_token` ≠ computed (>1 %) | error |
+| `UKJ-SCHEMA-202` | unknown quantization type | error |
+| `UKJ-SCHEMA-203` | manifest ≠ container (`layers`, `hidden`, `heads`, `context`, `vocab`) | error |
+| `UKJ-SCHEMA-204` | subtree counts/roles incoherent | error |
+| `UKJ-SCHEMA-205` | tensor density vs `density_by_role` mismatch | error |
+| `UKJ-SCHEMA-206` | `.subs` v2 map incoherent with the manifest | error |
+| `UKJ-SCHEMA-207` | does not fit `--ram-budget` (decimal MB) | error |
+
+Exit code `0` = valid (warnings allowed), `1` = invalid, `2` = usage/IO error. `--json` prints the full report (`checks`, `issues[]`, `declared_bytes_per_token`, `computed_bytes_per_token`, `ram_budget_mb`).
+
+`cabrita gate <candidate> --text <corpus> --master <reference> [--ids <tokens.json>] [--qa <tasks.jsonl>] [--ctx N]` runs the quality gate: manifest validation first (an invalid manifest rejects **before** any measurement), then perplexity on the corpus, top-1 agreement with the master on the same positions, and accuracy on the multiple-choice task suite. Thresholds are flags: `--perplexity-max` (default 30), `--top1-min` (0.9), `--qa-min` (0.5); a metric that cannot be measured (no QA file, no master) counts as a rejection with a note explaining why. Verdict is binary: `accepted` → exit `0`, `rejected` → exit `1`; usage/IO errors are `2`. The master is evaluated first and released (only its top-1 ids are kept), so two 11.6 GB models never sit in RAM together on a 13 GB machine. `--json` reports `verdict`, `thresholds`, `metrics[]` (name, threshold, value, pass, note), `schema`, `tokens` and `executed`.
+
+**Known divergence (reported, not hidden):** `parse_density` (F5.2) also accepts the alias `p_p` and the codes `p9_p`…`p12_p`, which are real densities the converter can write; the validator and the JSON mirror reject them with `UKJ-SCHEMA-103` so that a *manifest* only ever declares the canonical `p1_p`…`p8_p`. Measured numbers for the gate (real gpt-oss-20b candidate + master and the tiny fixture) are in [`benchmarks/results/schema_gate.json`](../benchmarks/results/schema_gate.json).
+
 ### Sharding v2
 
 A model can be distributed as N valid `.ukj` parts. Each part repeats the header but lists only its own tensors and adds:
@@ -563,6 +595,15 @@ cargo build --release
   --text ../benchmarks/corpus.txt --ctx 512 --json
 ./target/release/cabrita eval qa ../out/olmoe-q2_k-p1_p.ukj \
   --data ../benchmarks/qa.jsonl --ctx 512 --json
+
+# architecture manifest validation with stable codes (F5.5)
+./target/release/cabrita schema ../out/gpt-oss-20b-p8_p-manifest.ukj --json
+./target/release/cabrita schema ../out/model.ukj --require-manifest --ram-budget 2048
+
+# quality gate: schema + perplexity + top-1 vs master + task suite (F5.5)
+./target/release/cabrita gate ../out/gpt-oss-20b-p8_p-manifest.ukj \
+  --text ../benchmarks/corpus.txt --master ../out/gpt-oss-20b-p8_p.ukj \
+  --qa ../benchmarks/qa.jsonl --ctx 512 --json
 ./target/release/cabrita serve ../out/olmoe-q2_k-p1_p.ukj \
   --addr 127.0.0.1:8080 --ctx 512 --worlds ../worlds/olmoe.json
 

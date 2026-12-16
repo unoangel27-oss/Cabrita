@@ -440,14 +440,17 @@ impl SubsFile {
     }
 }
 
-fn es_rol_valido(role: &str) -> bool {
+/// Roles arquitectónicos que el mapa `.subs` v2 acepta. Los comparte el
+/// validador F5.5 (`schema.rs`) para no tener una segunda lista.
+pub fn es_rol_valido(role: &str) -> bool {
     matches!(
         role,
         "expert" | "attention" | "router" | "shared" | "embedding" | "output" | "norm" | "other"
     )
 }
 
-fn es_afinidad_valida(affinity: &str) -> bool {
+/// Afinidades de routing que el mapa `.subs` v2 acepta.
+pub fn es_afinidad_valida(affinity: &str) -> bool {
     matches!(
         affinity,
         "embedding" | "norm" | "attention" | "router" | "shared" | "dense" | "experts" | "output"

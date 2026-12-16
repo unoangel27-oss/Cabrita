@@ -22,7 +22,7 @@ use cabrita::{
     backup_worlds, ensure_subs, extract_subs, format_summary, inspect_report, restore_worlds,
     retrain_worlds, verify_report, verify_subs, UkjFile,
 };
-
+use cabrita::{gate, schema};
 #[derive(Parser)]
 #[command(
     name = "cabrita",
@@ -56,6 +56,10 @@ enum Command {
     World(WorldArgs),
     /// Perplejidad y QA corto para benchmarks reproducibles
     Eval(EvalArgs),
+    /// Valida el manifiesto de arquitectura con códigos estables (F5.5)
+    Schema(SchemaArgs),
+    /// Puerta de calidad numérica: esquema + perplejidad + top-1 + QA (F5.5)
+    Gate(GateArgs),
     /// Servidor HTTP compatible OpenAI + GUI embebida
     Serve(ServeArgs),
     /// Operadores de Fase 0: tics, stop-subparameter y continue parameter
@@ -649,6 +653,69 @@ enum EvalCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Args)]
+struct SchemaArgs {
+    /// Modelo .ukj cuyo manifiesto se valida
+    file: PathBuf,
+    /// .subs que se contrasta con el manifiesto (F5.3)
+    #[arg(long)]
+    subs: Option<PathBuf>,
+    /// Techo de RAM en MB decimales (1 GB = 1000 MB); 0 = sin techo
+    #[arg(long, default_value_t = 0)]
+    ram_budget: u64,
+    /// Un contenedor sin manifiesto es error, no aviso
+    #[arg(long)]
+    require_manifest: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct GateArgs {
+    /// Modelo .ukj candidato
+    file: PathBuf,
+    /// Corpus en UTF-8 con el que se puntúa la perplejidad
+    #[arg(long, required_unless_present = "ids")]
+    text: Option<PathBuf>,
+    /// JSON con los ids exactos a evaluar (misma tokenización que el maestro)
+    #[arg(long, conflicts_with = "text")]
+    ids: Option<PathBuf>,
+    /// Maestro de referencia para el acuerdo top-1 (mismo corpus, mismos ids)
+    #[arg(long, required_unless_present = "ids")]
+    master: Option<PathBuf>,
+    /// JSONL con prompt, choices y answer (la suite de tareas)
+    #[arg(long)]
+    qa: Option<PathBuf>,
+    /// .subs que se contrasta con el manifiesto
+    #[arg(long)]
+    subs: Option<PathBuf>,
+    /// Techo de RAM en MB decimales; 0 = sin techo
+    #[arg(long, default_value_t = 0)]
+    ram_budget: u64,
+    #[arg(long, default_value_t = 512)]
+    ctx: usize,
+    /// No puntúa las primeras N posiciones de cada trozo (llama-perplexity: ctx/2)
+    #[arg(long, default_value_t = 0)]
+    skip_first: usize,
+    /// Bytes del texto original (0 = tamaño del fichero)
+    #[arg(long, default_value_t = 0)]
+    text_bytes: usize,
+    /// Perplejidad máxima admitida
+    #[arg(long, default_value_t = 30.0)]
+    perplexity_max: f64,
+    /// Acuerdo top-1 mínimo con el maestro (0..1)
+    #[arg(long, default_value_t = 0.90)]
+    top1_min: f64,
+    /// Fracción mínima de aciertos QA (0..1)
+    #[arg(long, default_value_t = 0.50)]
+    qa_min: f64,
+    /// Omite la verificación SHA-256 al abrir
+    #[arg(long)]
+    no_verify_payload: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -3280,6 +3347,241 @@ fn cmd_route(args: RouteArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// ──── F5.5: validador de esquema y gate de calidad ────
+
+/// `cabrita schema`: valida el manifiesto embebido en un `.ukj` contra el
+/// esquema de arquitectura (códigos estables `UKJ-SCHEMA-nnn`), con el
+/// techo de RAM y el `.subs` opcionales. No verifica el payload (eso es
+/// `verify`) ni ejecuta el modelo.
+///
+/// Códigos de salida: 0 sin errores, 1 hay errores, 2 error de uso/E-S.
+fn cmd_schema(args: SchemaArgs) -> ExitCode {
+    let opts = schema::Options {
+        require_manifest: args.require_manifest,
+        ram_budget_mb: args.ram_budget,
+        subs: args.subs.clone(),
+    };
+    let report = match schema::validate_ukj(&args.file, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.json {
+        print_json(&report);
+    } else {
+        println!("{}", schema::summary(&report));
+        for issue in &report.issues {
+            println!("  {} {}: {}", issue.code, issue.path, issue.message);
+        }
+    }
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// `cabrita gate`: puerta de calidad numérica. Tres métricas —perplejidad,
+/// acuerdo top-1 con un maestro y suite QA— contra umbrales configurables.
+///
+/// Orden de ejecución: (1) esquema del candidato —un manifiesto inválido
+/// rechaza antes de medir—, (2) corpus, (3) top-1 del maestro y descarga
+/// inmediata, solo sobreviven sus ids; en 13 GB no caben dos modelos de
+/// 11,6 GB a la vez—, (4) medición del candidato.
+///
+/// Códigos de salida: 0 ACEPTADO, 1 RECHAZADO, 2 error de uso/E-S.
+fn cmd_gate(args: GateArgs) -> ExitCode {
+    let thresholds = gate::Thresholds {
+        perplexity_max: args.perplexity_max,
+        top1_min: args.top1_min,
+        qa_min: args.qa_min,
+    };
+    if let Err(e) = thresholds.check() {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+    }
+    let verify = !args.no_verify_payload;
+    let opts = schema::Options {
+        require_manifest: false,
+        ram_budget_mb: args.ram_budget,
+        subs: args.subs.clone(),
+    };
+    let schema_report = match schema::validate_ukj(&args.file, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let candidate = args.file.to_string_lossy().into_owned();
+    let master_name = args
+        .master
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    // Un manifiesto inválido rechaza antes de tocar el modelo.
+    if !schema_report.ok {
+        let report = gate::evaluate(
+            &gate::Measurements::default(),
+            &thresholds,
+            schema_report,
+            &candidate,
+            master_name.as_deref(),
+            false,
+        );
+        if args.json {
+            print_json(&report);
+        } else {
+            println!("{}", gate::summary(&report));
+        }
+        return ExitCode::from(1);
+    }
+
+    // Corpus: texto tokenizado con el tokenizador del candidato, o ids ya
+    // tokenizados (JSON `Vec<u32>`), la misma tokenización del maestro.
+    let mut cand = match OlmoeModel::open_with_verify(&args.file, verify, verify) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let corpus = if let Some(text) = &args.text {
+        let raw = match std::fs::read_to_string(text) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: no se puede leer {}: {e}", text.display());
+                return ExitCode::from(2);
+            }
+        };
+        match gate::Corpus::from_text(&cand, &raw, args.text_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let path = args.ids.as_ref().expect("clap exige --text o --ids");
+        let raw = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: no se puede leer {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        };
+        let ids: Vec<u32> = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: ids inválidos en {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        };
+        match gate::Corpus::from_ids(ids, String::new(), args.text_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+
+    // Suite QA opcional (JSONL: prompt, choices, answer).
+    let qa_items: Vec<QaItem> = if let Some(path) = &args.qa {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: no se puede leer {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        };
+        let items: std::result::Result<Vec<QaItem>, _> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect();
+        match items {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: JSONL inválido en {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Maestro primero: su top-1 por posición y descarga inmediata. Sin
+    // maestro no hay acuerdo que medir y la puerta no puede aceptar.
+    let mut master_ids = Vec::new();
+    if let Some(master_path) = &args.master {
+        let mut master = match OlmoeModel::open_with_verify(master_path, verify, verify) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "error: no se puede abrir el maestro {}: {e}",
+                    master_path.display()
+                );
+                return ExitCode::from(2);
+            }
+        };
+        master_ids = match gate::master_top1(&mut master, &corpus, args.ctx, None) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("error: no se pudo calcular el top-1 del maestro: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        drop(master);
+    }
+
+    // Medición del candidato (memmap: sin materializar el modelo).
+    let measurements = match gate::measure(
+        &mut cand,
+        &corpus,
+        args.ctx,
+        args.skip_first,
+        &master_ids,
+        &qa_items,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: no se pudo medir el candidato: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let report = gate::evaluate(
+        &measurements,
+        &thresholds,
+        schema_report,
+        &candidate,
+        master_name.as_deref(),
+        true,
+    );
+    if args.json {
+        print_json(&report);
+    } else {
+        println!("{}", gate::summary(&report));
+        for m in &report.metrics {
+            let estado = if m.pass { "pasa" } else { "no pasa" };
+            match m.value {
+                Some(v) => println!("  {}={v:.4} umbral {} · {estado}", m.name, m.threshold),
+                None => println!(
+                    "  {} sin medir ({}) · {estado}",
+                    m.name,
+                    m.note.as_deref().unwrap_or("sin nota")
+                ),
+            }
+        }
+    }
+    if report.accepted() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -3294,6 +3596,8 @@ fn main() -> ExitCode {
         Command::World(args) => cmd_world(args),
         Command::Memory(args) => cmd_memory(args),
         Command::Eval(args) => cmd_eval(args),
+        Command::Schema(args) => cmd_schema(args),
+        Command::Gate(args) => cmd_gate(args),
         Command::Serve(args) => cmd_serve(args),
         Command::Tics(args) => cmd_tics(args),
         Command::Vulkan(args) => cmd_vulkan(args),

@@ -27,37 +27,65 @@ pub struct Breakdown {
 }
 
 /// Bytes por bloque `(bytes, elementos)` de cada cuantización GGML soportada.
+///
+/// Tabla única: el desglose, `UKJ-SCHEMA-202` y el espejo JSON de
+/// `docs/schema/` leen de aquí ([`known_quants`]), así que añadir una fila
+/// sin actualizar el esquema lo caza la prueba `espejo_json_y_validador_*
+/// de `schema.rs`.
+const QUANT_FRACTIONS: &[(&str, u128, u128)] = &[
+    ("F32", 4, 1),
+    ("I32", 4, 1),
+    ("F16", 2, 1),
+    ("BF16", 2, 1),
+    ("I16", 2, 1),
+    ("I8", 1, 1),
+    ("I64", 8, 1),
+    ("F64", 8, 1),
+    ("Q4_0", 18, 32),
+    ("Q4_1", 20, 32),
+    ("Q5_0", 22, 32),
+    ("Q5_1", 24, 32),
+    ("Q8_0", 34, 32),
+    ("Q8_1", 36, 32),
+    ("Q2_K", 84, 256),
+    ("Q3_K", 110, 256),
+    ("Q4_K", 144, 256),
+    ("Q5_K", 176, 256),
+    ("Q6_K", 210, 256),
+    ("Q8_K", 292, 256),
+    ("MXFP4", 17, 32),
+    ("IQ4_NL", 18, 32),
+    ("IQ4_XS", 136, 256),
+    ("IQ3_S", 110, 256),
+    ("Q3_K_S", 110, 256),
+    ("IQ3_XXS", 98, 256),
+    ("IQ2_XS", 74, 256),
+    ("IQ2_S", 82, 256),
+    ("IQ2_XXS", 66, 256),
+    ("IQ1_S", 50, 256),
+    ("IQ1_M", 56, 256),
+];
+
 fn quant_fraction(name: &str) -> Option<(u128, u128)> {
     let q = name.trim().to_ascii_uppercase();
-    match q.as_str() {
-        "F32" | "I32" => Some((4, 1)),
-        "F16" | "BF16" | "I16" => Some((2, 1)),
-        "I8" => Some((1, 1)),
-        "I64" | "F64" => Some((8, 1)),
-        "Q4_0" => Some((18, 32)),
-        "Q4_1" => Some((20, 32)),
-        "Q5_0" => Some((22, 32)),
-        "Q5_1" => Some((24, 32)),
-        "Q8_0" => Some((34, 32)),
-        "Q8_1" => Some((36, 32)),
-        "Q2_K" => Some((84, 256)),
-        "Q3_K" => Some((110, 256)),
-        "Q4_K" => Some((144, 256)),
-        "Q5_K" => Some((176, 256)),
-        "Q6_K" => Some((210, 256)),
-        "Q8_K" => Some((292, 256)),
-        "MXFP4" => Some((17, 32)),
-        "IQ4_NL" => Some((18, 32)),
-        "IQ4_XS" => Some((136, 256)),
-        "IQ3_S" | "Q3_K_S" => Some((110, 256)),
-        "IQ3_XXS" => Some((98, 256)),
-        "IQ2_XS" => Some((74, 256)),
-        "IQ2_S" => Some((82, 256)),
-        "IQ2_XXS" => Some((66, 256)),
-        "IQ1_S" => Some((50, 256)),
-        "IQ1_M" => Some((56, 256)),
-        _ => None,
-    }
+    QUANT_FRACTIONS
+        .iter()
+        .find(|(n, _, _)| *n == q)
+        .map(|&(_, num, den)| (num, den))
+}
+
+/// `true` si la tabla única `quant_fraction` reconoce la cuantización `name`.
+///
+/// Expone esa tabla al validador F5.5 para que el código `UKJ-SCHEMA-202`
+/// consulte la misma fuente que usa el desglose, sin duplicar la lista.
+pub fn is_known_quant(name: &str) -> bool {
+    quant_fraction(name).is_some()
+}
+
+/// Nombres canónicos de las cuantizaciones que la aritmética de bytes
+/// conoce, en orden de tabla. Fuente única para el espejo JSON y los tests.
+pub fn known_quants() -> impl Iterator<Item = &'static str> {
+    QUANT_FRACTIONS.iter().map(|(n, _, _)| *n)
 }
 
 /// Bytes que ocupan `elements` valores con la cuantización `name`, redondeando

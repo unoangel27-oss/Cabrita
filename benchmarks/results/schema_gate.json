@@ -145,8 +145,8 @@
   "real_gpt_oss_accept": {
    "command": "cabrita gate out/gpt-oss-20b-p8_p-manifest.ukj --text /tmp/opencode/f55/corpus-300.txt --master out/gpt-oss-20b-p8_p.ukj --qa benchmarks/qa.jsonl --ctx 512 --json",
    "command_notes": "corpus = primeros 300 bytes de benchmarks/corpus.txt (la corrida con el corpus completo de 798 bytes no terminó en 30 min y se cortó con timeout 124); lanzada ~11:03, JSON escrito 12:10 → ~67 min de wall en un proceso único con --ctx 512",
-   "exit": 0,
-   "exit_note": "el código de salida no se capturó en esta corrida; el JSON completo solo se imprime en el camino que retorna 0, y el contrato 0/aceptado está cubierto por el test cli_gate_acepta_al_candidato_que_supera_los_umbrales",
+   "exit": null,
+   "exit_note": "el código de salida no se capturó en esta corrida; el JSON se imprime tanto en el camino de aceptación (exit 0) como en el de rechazo (exit 1), así que la mera presencia del JSON completo no demuestra exit 0. El veredicto accepted sí quedó registrado en el JSON; el contrato 0/aceptado está cubierto por el test cli_gate_acepta_al_candidato_que_supera_los_umbrales",
    "verdict": "accepted",
    "executed": true,
    "tokens": 59,

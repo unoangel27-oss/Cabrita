@@ -181,11 +181,11 @@ Two artifacts validate a candidate before anyone spends tokens on it:
 | Code | Meaning | Severity |
 |---|---|---|
 | `UKJ-SCHEMA-001` | manifest absent (F5.1 allows it) | warning, error with `--require-manifest` |
-| `UKJ-SCHEMA-101` | required field missing | error |
+| `UKJ-SCHEMA-101` | required field missing (including `sliding` without `window`) | error |
 | `UKJ-SCHEMA-102` | wrong type | error |
 | `UKJ-SCHEMA-103` | enum/pattern violation (unknown property, bad `kind`, bad density) | error |
 | `UKJ-SCHEMA-104` | shape (`layers` ≠ `layer` length, misaligned `index`) | error |
-| `UKJ-SCHEMA-105` | out-of-range value (zero `hidden`, `window` required for `sliding`) | error |
+| `UKJ-SCHEMA-105` | out-of-range value (zero `hidden`, `window` < 1) | error |
 | `UKJ-SCHEMA-106` | manifest `version` newer than supported | warning |
 | `UKJ-SCHEMA-201` | declared `active_bytes_per_token` ≠ computed (>1 %) | error |
 | `UKJ-SCHEMA-202` | unknown quantization type | error |

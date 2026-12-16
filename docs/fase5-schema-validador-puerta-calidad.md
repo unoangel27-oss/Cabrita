@@ -38,10 +38,10 @@ códigos estables (tabla completa en
 - **Aviso, no error:** `001` (manifiesto ausente — F5.1 lo permite) y `106`
   (versión de manifiesto futura). `--require-manifest` convierte el `001` en
   error.
-- **Forma y contenido:** `101` campo obligatorio, `102` tipo, `103`
-  enum/patrón (propiedad desconocida, `kind`, densidad), `104` forma
-  (`layers` ≠ `layer`, `index` desalineado), `105` fuera de rango (`hidden`
-  cero, `sliding` sin `window`).
+- **Forma y contenido:** `101` campo obligatorio (incluido `sliding` sin
+  `window`), `102` tipo, `103` enum/patrón (propiedad desconocida, `kind`,
+  densidad), `104` forma (`layers` ≠ `layer`, `index` desalineado), `105`
+  fuera de rango (`hidden` cero, `window` < 1).
 - **Coherencia con el contenido:** `201` bytes declarados ≠ calculados (>1 %),
   `202` cuantización desconocida, `203` manifiesto ≠ contenedor (`layers`,
   `hidden`, `heads`, `context`, `vocab`, matrices), `204` subárboles,
@@ -115,8 +115,9 @@ que los tests de integración, con el mismo payload que el fixture tiny):
 **Puerta sobre el candidato real** (gpt-oss-20b, 11,6 GB; maestro el mismo
 modelo sin manifiesto): `cabrita gate out/gpt-oss-20b-p8_p-manifest.ukj
 --text <300 bytes de benchmarks/corpus.txt> --master out/gpt-oss-20b-p8_p.ukj
---qa benchmarks/qa.jsonl --ctx 512 --json` → **exit 0 · ACEPTADO** en ~67
-min (un proceso, debug build, CPU sola):
+--qa benchmarks/qa.jsonl --ctx 512 --json` → **ACEPTADO** (`verdict:
+accepted` en el JSON; el código de salida de esa corrida no se capturó) en
+~67 min (un proceso, debug build, CPU sola):
 
 | Métrica | Medido | Umbral | Sentido | Resultado |
 |---|---:|---:|---|---|

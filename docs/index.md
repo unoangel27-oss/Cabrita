@@ -25,6 +25,7 @@ subparameters, routes/worlds, operators and `p_p` quantization.
 - [UKJ v1 Format (implementation)](formato-ukj-v1.md): container bytes, checksums, `.subs`, CLI and real results.
 - [F5.3: `.subs` v2 as an execution map](fase5-subs-v2-mapa-ejecucion.md): role, routing affinity and load order, standalone execution, measured results.
 - [F5.4: tics as architecture control and RAM budget](fase5-tics-control-arquitectura-presupuesto.md): cap experts, freeze a subtree, switch layer groups, decimal budget, reversibility and measured RSS savings.
+- [F5.5: architecture schema, validator and quality gate](fase5-schema-validador-puerta-calidad.md): JSON Schema mirror, 14 stable error codes, perplexity/top-1/task gate with a binary verdict.
 
 ## Status
 
@@ -66,6 +67,7 @@ subparameters, routes/worlds, operators and `p_p` quantization.
     - [x] World taxonomy bound to the model architecture (`worlds/<arch>.json`); gpt-oss never inherits `worlds/olmoe.json`.
     - [x] F4.1 byte budget: `cabrita budget` itemises the **2.30 GB/token** (experts 1.27, output 0.62, attention 0.40, shared 9 MB), `--ram-budget` refuses a config whose non-evictable resident set exceeds the ceiling (exit 3), and `bench` reports peak RSS **plus** system `Cached` and effective GB/s. Cold ceiling with `--drop-page-cache`: **3.94 tok/s** (4 GB cache, 5.59 GB peak) and **3.46 tok/s** (streaming, 1.34 GB peak); the page cache, not the disk, is why the file's ~11 GB still occupy RAM. Details in [fase4-presupuesto-ram.md](fase4-presupuesto-ram.md).
     - [x] F5.1 architecture manifest: the header can carry an optional `architecture` object (per layer: width, attention type, routing, quant per role) with the active bytes/token it declares. The runtime recomputes it and refuses a model whose manifest is off by >1 % or whose 2.30 GB/token exceeds `--ram-budget`; old `.ukj` files load with an unknown budget. Converter (Python) and runtime (Rust) agree exactly: 2,296,974,780 B/token. Details in [fase5-manifiesto-arquitectura.md](fase5-manifiesto-arquitectura.md).
+    - [x] F5.5 architecture schema + validator + quality gate: the declarative mirror [schema/architecture-manifest.schema.json](schema/architecture-manifest.schema.json) is kept in sync with the normative Rust validator (`cabrita schema`, codes 001/101–106/201–207), and `cabrita gate` accepts or rejects a candidate with numbers (schema → perplexity → top-1 vs master → task suite, exit 0/1/2). The real gpt-oss-20b candidate validates (1399 checks, 2,296,974,780 B/token declared = computed) and the gate numbers live in [benchmarks/results/schema_gate.json](../benchmarks/results/schema_gate.json). Reported divergence: the spec says `p1_p`…`p8_p` but F5.2 also accepts `p_p`/`p9_p`…`p12_p`; the validator refuses non-canonical codes. Details in [fase5-schema-validador-puerta-calidad.md](fase5-schema-validador-puerta-calidad.md).
 
 ## Next steps
 

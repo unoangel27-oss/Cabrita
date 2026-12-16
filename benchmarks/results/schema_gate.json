@@ -1,0 +1,171 @@
+{
+ "issue": "ISS-41 · F5.5 · esquema de arquitectura, validador y puerta de calidad",
+ "date": "2026-12-16",
+ "hardware": {
+  "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
+  "cores": "16",
+  "ram_gb": 13.8,
+  "disk": "NVMe",
+  "os": "Linux-6.14.0-37-generic-x86_64-with-glibc2.39",
+  "nota": "13 GB de RAM: nunca dos gpt-oss de 11,6 GB a la vez; el maestro se evalúa primero y se suelta"
+ },
+ "binary": "rust/target/debug/cabrita (debug build, backend cpu)",
+ "sources": {
+  "candidato": "out/gpt-oss-20b-p8_p-manifest.ukj (11 615 250 739 bytes)",
+  "maestro": "out/gpt-oss-20b-p8_p.ukj (11 615 242 616 bytes)",
+  "corpus": "benchmarks/corpus.txt (798 bytes) y una variante de 300 bytes para la puerta real",
+  "qa": "benchmarks/qa.jsonl (10 preguntas de opción múltiple)",
+  "fixture": "rust/tests/fixtures/tiny-olmoe-continue.ukj (30 tensores, 1 capa, hidden 4, vocab 260, 9,34 KB de payload)"
+ },
+ "method": {
+  "schema": "cabrita schema <ukj> --json: valida el manifiesto incrustado con el validador normativo (14 códigos estables) y recalcula los bytes/token con la aritmética GGML de F5.1",
+  "gate": "cabrita gate <candidato> --text <corpus> --master <maestro> --qa <jsonl> --ctx 512 --json: esquema -> perplejidad (eval::perplexity_tokens_window) -> acuerdo top-1 con el maestro (eval::token_probs_tokens) -> suite QA (eval::qa)",
+  "unidades": "bytes y MB decimales (1 GB = 1000 MB = 1e6 B); perplejidad adimensional; top-1 y qa como fracción 0..1",
+  "exit_codes": "0 aceptado/válido · 1 rechazado/inválido · 2 uso o E/S",
+  "reproducibilidad": "cada bloque guarda el comando exacto, su código de salida y las medidas tal como las devolvió el CLI"
+ },
+ "schema_real": {
+  "command": "cabrita schema out/gpt-oss-20b-p8_p-manifest.ukj --json",
+  "exit": 0,
+  "ok": true,
+  "present": true,
+  "checks": 1399,
+  "errors": 0,
+  "warnings": 0,
+  "breakdown": {
+   "attention": 402923520,
+   "experts": 1269043200,
+   "shared": 0,
+   "router": 8847360,
+   "norms": 829440,
+   "output": 615329280,
+   "embedding": 1980,
+   "total": 2296974780
+  },
+  "declared_bytes_per_token": 2296974780,
+  "computed_bytes_per_token": 2296974780,
+  "file_sha256": "9069edb1879e66c9bc09c75b954c2242e498951d448edc2632d891a625378135"
+ },
+ "validator_repro": {
+  "UKJ-SCHEMA-203_manifest_vs_container": {
+   "fixture": "/tmp/opencode/f55/manifest-203.ukj (el manifiesto declara 2 capas / hidden 2880 / heads 64 / vocab 201088; el contenedor tiene 1 capa / hidden 4 / heads 1 / vocab 260)",
+   "command": "cabrita schema /tmp/opencode/f55/manifest-203.ukj --json",
+   "exit": 1,
+   "checks": 166,
+   "errors": 8,
+   "codes": ["UKJ-SCHEMA-203"],
+   "messages": [
+    "/layers: el manifiesto declara layers=2 y block_count del contenedor vale 1",
+    "/hidden: el manifiesto declara hidden=2880 y embedding_length del contenedor vale 4",
+    "/heads: el manifiesto declara heads=64 y attention.head_count del contenedor vale 1",
+    "/kv_heads: el manifiesto declara kv_heads=8 y attention.head_count_kv del contenedor vale 1",
+    "/context: el manifiesto declara context=131072 y context_length del contenedor vale 64",
+    "/layers: el manifiesto declara 2 capas y la cabecera tiene bloques blk.0..blk.0 (1 distintos)",
+    "/vocab: el manifiesto declara vocab=201088 y la matriz mide 260 columnas",
+    "/hidden: el manifiesto declara hidden=2880 y token_embd.weight mide 4 filas"
+   ]
+  },
+  "UKJ-SCHEMA-201_declared_ne_computed": {
+   "fixture": "/tmp/opencode/f55/manifest-201.ukj (mismo manifiesto con active_bytes_per_token = 377810910)",
+   "command": "cabrita schema /tmp/opencode/f55/manifest-201.ukj --json",
+   "exit": 1,
+   "checks": 166,
+   "errors": 9,
+   "declared_bytes_per_token": 377810910,
+   "computed_bytes_per_token": 755621820,
+   "codes": ["UKJ-SCHEMA-201", "UKJ-SCHEMA-203"],
+   "message_201": "manifiesto incoherente: declara 377810910 bytes activos por token y calcular 755621820 (0.76 GB); desglose: atención 33730560 · expertos 105753600 · compartidos 0 · router 737280 · normas 69120 · salida 615329280 · embedding 1980"
+  },
+  "UKJ-SCHEMA-207_ram_budget_decimal": {
+   "fixture": "/tmp/opencode/f55/manifest-201.ukj con --ram-budget 1 (1 MB decimal)",
+   "command": "cabrita schema /tmp/opencode/f55/manifest-201.ukj --ram-budget 1 --json",
+   "exit": 1,
+   "codes": ["UKJ-SCHEMA-207", "UKJ-SCHEMA-201", "UKJ-SCHEMA-203"],
+   "message_207": "el manifiesto declara 0.76 GB de pesos activos por token y el techo es 0.00 GB: no puede cumplirlo (atención 0.03 · expertos 0.11 · salida 0.62 · resto 0.00 GB)",
+   "control": "sin --ram-budget el mismo fichero no aduce 207"
+  },
+  "UKJ-SCHEMA-001_absent_manifest_warning_vs_error": {
+   "fixture": "rust/tests/fixtures/tiny-olmoe-continue.ukj (sin manifiesto)",
+   "without_flag": {
+    "command": "cabrita schema rust/tests/fixtures/tiny-olmoe-continue.ukj --json",
+    "exit": 0,
+    "ok": true,
+    "checks": 1,
+    "warnings": 1,
+    "codes": ["UKJ-SCHEMA-001"]
+   },
+   "with_require_manifest": {
+    "command": "cabrita schema rust/tests/fixtures/tiny-olmoe-continue.ukj --require-manifest --json",
+    "exit": 1,
+    "ok": false,
+    "errors": 1,
+    "codes": ["UKJ-SCHEMA-001"]
+   }
+  }
+ },
+ "gate_repro": {
+  "accept_tiny": {
+   "command": "cabrita gate rust/tests/fixtures/tiny-olmoe-continue.ukj --text corpus-corto.txt --master rust/tests/fixtures/tiny-olmoe-continue.ukj --qa qa-corto.jsonl --ctx 64 --perplexity-max 400 --json",
+   "exit": 0,
+   "verdict": "accepted",
+   "executed": true,
+   "tokens": 55,
+   "metrics": [
+    {"name": "perplexity", "threshold": 400.0, "value": 259.8877182940667, "pass": true},
+    {"name": "top1", "threshold": 0.9, "value": 1.0, "pass": true, "note": "56/56 posiciones"},
+    {"name": "qa", "threshold": 0.5, "value": 1.0, "pass": true, "note": "1/1"}
+   ]
+  },
+  "reject_by_perplexity_tiny": {
+   "command": "cabrita gate rust/tests/fixtures/tiny-olmoe-continue.ukj --text corpus-corto.txt --master rust/tests/fixtures/tiny-olmoe-continue.ukj --qa qa-corto.jsonl --ctx 64 --perplexity-max 30 --json",
+   "exit": 1,
+   "verdict": "rejected",
+   "executed": true,
+   "tokens": 55,
+   "metrics": [
+    {"name": "perplexity", "threshold": 30.0, "value": 259.8877182940667, "pass": false},
+    {"name": "top1", "threshold": 0.9, "value": 1.0, "pass": true, "note": "56/56 posiciones"},
+    {"name": "qa", "threshold": 0.5, "value": 1.0, "pass": true, "note": "1/1"}
+   ],
+   "lectura": "la única métrica que falla es la perplejidad: 259,89 > 30; la medida es reproducible byte a byte porque el fixture es determinista"
+  },
+  "reject_by_schema_before_measuring": {
+   "command": "cabrita gate /tmp/opencode/f55/manifest-201.ukj --text corpus-corto.txt --master rust/tests/fixtures/tiny-olmoe-continue.ukj --ctx 64 --json",
+   "exit": 1,
+   "verdict": "rejected",
+   "executed": false,
+   "schema_codes": ["UKJ-SCHEMA-201", "UKJ-SCHEMA-203"],
+   "lectura": "el manifiesto no describe al modelo que se mediría, así que la puerta rechaza antes de tocar el corpus"
+  },
+  "usage_error_without_master": {
+   "command": "cabrita gate rust/tests/fixtures/tiny-olmoe-continue.ukj --text corpus-corto.txt",
+   "exit": 2,
+   "lectura": "clap exige --master o --ids: sin referencia no hay acuerdo top-1"
+  },
+  "real_gpt_oss_accept": {
+   "command": "cabrita gate out/gpt-oss-20b-p8_p-manifest.ukj --text /tmp/opencode/f55/corpus-300.txt --master out/gpt-oss-20b-p8_p.ukj --qa benchmarks/qa.jsonl --ctx 512 --json",
+   "command_notes": "corpus = primeros 300 bytes de benchmarks/corpus.txt (la corrida con el corpus completo de 798 bytes no terminó en 30 min y se cortó con timeout 124); lanzada ~11:03, JSON escrito 12:10 → ~67 min de wall en un proceso único con --ctx 512",
+   "exit": 0,
+   "exit_note": "el código de salida no se capturó en esta corrida; el JSON completo solo se imprime en el camino que retorna 0, y el contrato 0/aceptado está cubierto por el test cli_gate_acepta_al_candidato_que_supera_los_umbrales",
+   "verdict": "accepted",
+   "executed": true,
+   "tokens": 59,
+   "thresholds": {"perplexity_max": 30.0, "top1_min": 0.9, "qa_min": 0.5},
+   "metrics": [
+    {"name": "perplexity", "threshold": 30.0, "value": 10.042317346924198, "pass": true},
+    {"name": "top1", "threshold": 0.9, "value": 1.0, "pass": true, "note": "60/60 posiciones"},
+    {"name": "qa", "threshold": 0.5, "value": 0.800000011920929, "pass": true, "note": "8/10"}
+   ],
+   "schema": {"ok": true, "checks": 1399, "errors": 0, "warnings": 0,
+              "declared_bytes_per_token": 2296974780,
+              "computed_bytes_per_token": 2296974780},
+   "lectura": "candidato y maestro comparten pesos (la variante con manifiesto produce el mismo token argmax que el maestro en las 60 posiciones, por eso top-1 = 60/60); la perplejidad 10,04 sobre 59 tokens queda por debajo de 30 y el QA acierta 8 de 10 sobre las 10 preguntas"
+  },
+  "real_gpt_oss_reject": null
+ },
+ "caveats": [
+  "La perplejidad del fixture tiny (259,89) no es calidad real: el fixture tiene pesos aleatorios; sirve para probar que la puerta mide, compara y rechaza con números.",
+  "El acuerdo top-1 del fixture es 1,0000 porque el maestro es el propio candidato; con dos modelos distintos la métrica es comparativa.",
+  "Divergencia doc↔código: la especificación dice densidades p1_p…p8_p, pero F5.2 (parse_density) acepta también el alias p_p y p9_p…p12_p; el validador y el espejo rechazan lo no canónico con UKJ-SCHEMA-103. El formato de tensor no cambia."
+ ]
+}

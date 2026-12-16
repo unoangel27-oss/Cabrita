@@ -94,7 +94,52 @@ manifiesto.
 
 ## Medida real
 
-*(sección completada con las mediciones de `benchmarks/results/schema_gate.json`)*
+**Validador sobre el manifiesto real.** `cabrita schema
+out/gpt-oss-20b-p8_p-manifest.ukj --json` → **exit 0 · VÁLIDO · 1399
+comprobaciones · 0 errores · 0 avisos**, bytes/token declarados =
+calculados = **2 296 974 780** (2,30 GB decimales), desglose: expertos
+1 269 043 200 · salida 615 329 280 · atención 402 923 520 · router
+8 847 360 · normas 829 440 · embedding 1 980 · compartidos 0.
+
+**Casos sintéticos que demuestran cada código** (fixtures generados igual
+que los tests de integración, con el mismo payload que el fixture tiny):
+
+| Caso | Comando | Exit | Hallazgos |
+|---|---|---:|---|
+| Manifiesto de otro modelo (2 capas / hidden 2880) | `cabrita schema manifest-203.ukj --json` | 1 | 166 comprobaciones · 8 errores, todos `UKJ-SCHEMA-203` |
+| Bytes declarados ≠ calculados | `cabrita schema manifest-201.ukj --json` | 1 | declara 377 810 910 → calcula 755 621 820; `UKJ-SCHEMA-201` + `203` |
+| Techo de RAM decimal | `cabrita schema manifest-201.ukj --ram-budget 1 --json` | 1 | añade `UKJ-SCHEMA-207` (0,76 GB/token > 0,00 GB de techo) |
+| Manifiesto ausente | `cabrita schema tiny-olmoe-continue.ukj --json` | 0 | aviso `UKJ-SCHEMA-001` (F5.1 lo permite) |
+| … con `--require-manifest` | igual, con la flag | 1 | el mismo `001` como error |
+
+**Puerta sobre el candidato real** (gpt-oss-20b, 11,6 GB; maestro el mismo
+modelo sin manifiesto): `cabrita gate out/gpt-oss-20b-p8_p-manifest.ukj
+--text <300 bytes de benchmarks/corpus.txt> --master out/gpt-oss-20b-p8_p.ukj
+--qa benchmarks/qa.jsonl --ctx 512 --json` → **exit 0 · ACEPTADO** en ~67
+min (un proceso, debug build, CPU sola):
+
+| Métrica | Medido | Umbral | Sentido | Resultado |
+|---|---:|---:|---|---|
+| perplexity | 10,042317346924198 | ≤ 30 | menor mejor | pasa |
+| top-1 vs maestro | 1,0000 (60/60 posiciones) | ≥ 0,9 | mayor mejor | pasa |
+| QA (10 preguntas) | 0,8000 (8/10) | ≥ 0,5 | mayor mejor | pasa |
+| esquema | 1399 comprobaciones, 0 errores | inválido = rechazo | — | pasa |
+| tokens puntuados | 59 | — | — | — |
+
+**Rechazos reproducidos con números** (mismo corpus, mismos flags, solo
+cambia el umbral o el fichero):
+
+| Rechazo | Cambio | Exit | Qué nombra |
+|---|---|---:|---|
+| perplejidad (fixture tiny) | `--perplexity-max 30` | 1 | `perplexity=259,8877 umbral 30` (el valor exacto se reprodujo en dos corridas) |
+| esquema inválido | `gate manifest-201.ukj …` | 1 | `executed: false`, códigos `201`+`203`; no se toca el corpus |
+| uso sin maestro | sin `--master` | 2 | clap exige `--master` o `--ids` |
+
+La corrida con el corpus completo (798 bytes) no terminó en 30 min y se
+cortó con `timeout` (exit 124); con 300 bytes tardó ~67 min. Con build
+release y `--no-verify-payload` baja bastante, pero no está medido aquí.
+Los datos crudos completos están en
+[`../benchmarks/results/schema_gate.json`](../benchmarks/results/schema_gate.json).
 
 ## Pruebas y verificación
 

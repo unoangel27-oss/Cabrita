@@ -8,7 +8,7 @@ por token y la calidad de la puerta F5.5.
 
 ```bash
 cabrita banco \
-  --candidata alpha=alph.json,pesos.ukj \
+  --candidata alpha=alpha.json,pesos.ukj \
   --candidata beta=beta.json,pesos.ukj \
   --text benchmarks/corpus.txt --master pesos.ukj --qa benchmarks/qa.jsonl \
   --out-dir out/banco --ctx 512 --runs 3 --drop-page-cache \
@@ -56,7 +56,8 @@ flowchart LR
    (`--perplexity-max`, `--top1-min`, `--qa-min`). Un manifiesto inválido
    rechaza **antes de medir** y la fila queda con sus códigos
    `UKJ-SCHEMA-*`; `bytes/token` sale igual, porque es lo que el esquema
-   recalcula.
+   recalcula. Un exit 2 de la puerta (error de uso/E-S, por ejemplo un umbral
+   no finito) deja el motivo en la fila y se propaga como **exit 2**.
 4. **Medición** (`cabrita bench`, `--runs` veces): tok/s del decode, RSS pico
    (MB decimales) y `Cached` de `/proc/meminfo` en el momento del informe.
    La fila guarda `[mediana, mínimo, máximo]` de tok/s, el RSS más alto y el
@@ -73,10 +74,11 @@ flowchart LR
 |---|---|
 | 0 | Todas las candidatas llegaron a la puerta y la aceptaron (en `--build-only`: todas con esquema válido). |
 | 1 | Alguna rechazada: esquema inválido o umbral de la puerta. |
-| 2 | Error de uso/E-S: spec mal formada, manifiesto ilegible, JSON inválido o fallo al construir. |
+| 2 | Error de uso/E-S: spec mal formada, manifiesto ilegible, JSON inválido, fallo al construir o exit 2 de `gate`/`schema`/`bench`. |
 | 3 | Alguna candidata no cabe en `--ram-budget` (mismo contrato que F5.4). |
 
-Precedencia: 2 (no se completó la construcción) → 3 (techo) → 1 (veredicto) → 0.
+Precedencia: 2 (error de uso/E-S/construcción) → 3 (techo) → 1 (veredicto) → 0.
+La decide una única función, `bank::codigo_salida`, con test unitario.
 
 ### Flags
 
@@ -130,7 +132,7 @@ maestro compartidos):
   --text ../benchmarks/corpus.txt --master ../out/olmoe-q2_k-p8_p.ukj \
   --qa ../benchmarks/qa.jsonl --out-dir /tmp/opencode/f56/out \
   --ctx 512 --tokens 32 --runs 3 --drop-page-cache --no-verify-payload \
-  --json real-banco.json        # exit 0 · 789 s (18:15:48 → 18:29:17)
+  --json real-banco.json        # exit 0 · 809 s (18:15:48 → 18:29:17)
 ```
 
 | candidata | esquema | tok/s (mediana [min-max]) | RSS pico MB | Cached MB | bytes/token | ppl | top1 | qa | veredicto |
@@ -165,12 +167,13 @@ inyectado) y `cabrita verify out/p8.ukj` da `OK`.
 
 ## Pruebas
 
-- **Unitarias** (`rust/src/bank.rs`, 6): parseo de candidata válida y
+- **Unitarias** (`rust/src/bank.rs`, 7): parseo de candidata válida y
   rechazos (sin `=`, con ruta, vacía), manifiesto envuelto/`null`/raíz no
   objeto, mediana y rango (serie par e impar, serie vacía), columnas de la
   tabla con las cifras del criterio (una fila sin medir pinta `—`, no un
-  cero) y veredicto del banco.
-- **Integración** (`rust/tests/ukj.rs`, 4):
+  cero), veredicto del banco y precedencia 2 → 3 → 1 → 0 de
+  `bank::codigo_salida`.
+- **Integración** (`rust/tests/ukj.rs`, 5):
   - `cli_banco_construye_mide_y_acepta` — camino feliz: construye, la puerta
     acepta, `--runs 2` deja `[mediana, mín, máx]`, el entorno queda registrado
     y el `.ukj` construido pasa `verify` y `schema` (exit 0, 4688 B/token).
@@ -181,3 +184,6 @@ inyectado) y `cabrita verify out/p8.ukj` da `OK`.
     doble de lo calculado → `UKJ-SCHEMA-201`, fila sin medir, **exit 1**.
   - `cli_banco_rechaza_por_techo_de_ram` — `--ram-budget 1` → `bench` sale con
     3, la fila dice «no cabe en el techo de RAM», **exit 3**.
+  - `cli_banco_propaga_exit_2_de_la_puerta` — `--perplexity-max=NaN` → la puerta
+    sale con 2 sin JSON, la fila conserva el motivo («la puerta no devolvió
+    JSON (exit Some(2))») y el banco termina con **exit 2**.

@@ -2986,6 +2986,63 @@ fn cli_banco_rechaza_por_techo_de_ram() {
 }
 
 #[test]
+fn cli_banco_propaga_exit_2_de_la_puerta() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, qa) = gate_inputs(dir.path());
+    let manifiesto = dir.path().join("alpha.json");
+    fs::write(
+        &manifiesto,
+        serde_json::to_string_pretty(&manifiesto_true(4688)).unwrap(),
+    )
+    .unwrap();
+    let outdir = dir.path().join("out");
+    let salida = dir.path().join("banco.json");
+    let candidata = format!("alpha={},{}", manifiesto.display(), model.display());
+
+    // Umbral no finito: la puerta sale con error de uso (exit 2) antes de
+    // emitir JSON; el banco debe propagar el 2 y no convertirlo en rechazo 1.
+    let (code, out) = run_cli(&[
+        "banco",
+        "--candidata",
+        &candidata,
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        model.to_str().unwrap(),
+        "--qa",
+        qa.to_str().unwrap(),
+        "--out-dir",
+        outdir.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--perplexity-max=NaN",
+        "--prompt",
+        "hola",
+        "--runs",
+        "1",
+        "--json",
+        salida.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "un exit 2 de la puerta se propaga: {out}");
+
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&salida).unwrap()).unwrap();
+    let row = &v["rows"][0];
+    assert!(
+        row["note"]
+            .as_str()
+            .unwrap()
+            .contains("la puerta no devolvió JSON (exit Some(2))"),
+        "{v}"
+    );
+    assert!(row.get("tok_s").is_none(), "no debe medir: {v}");
+    assert!(
+        row.get("accepted").is_none(),
+        "la puerta no emitió veredicto: {v}"
+    );
+}
+
+#[test]
 fn cli_gate_sin_maestro_es_error_de_uso() {
     let dir = tempdir().unwrap();
     let model = fixture("tiny-olmoe-continue.ukj");

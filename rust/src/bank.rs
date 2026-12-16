@@ -344,6 +344,31 @@ pub fn alguna_sin_techo(rows: &[Row]) -> bool {
     })
 }
 
+/// Código de salida del banco con precedencia 2 → 3 → 1 → 0.
+///
+/// `error_uso` cubre parseo, construcción y cualquier subcomando que no
+/// devuelva el contrato 0/1 (gate/schema) o 0/3 (bench). En `--build-only`
+/// solo cuenta si todas las filas tienen esquema válido.
+pub fn codigo_salida(rows: &[Row], error_uso: bool, build_only: bool) -> u8 {
+    if error_uso {
+        return 2;
+    }
+    if build_only {
+        return if !rows.is_empty() && rows.iter().all(|r| r.schema_ok) {
+            0
+        } else {
+            1
+        };
+    }
+    if alguna_sin_techo(rows) {
+        3
+    } else if todas_aceptadas(rows) {
+        0
+    } else {
+        1
+    }
+}
+
 /// Tabla comparativa en texto, con las columnas del criterio de cierre.
 ///
 /// Los números ausentes pintan `—`: una candidata que no llegó a medirse no
@@ -629,5 +654,43 @@ mod tests {
         };
         assert!(!alguna_sin_techo(&[Row::default()]));
         assert!(alguna_sin_techo(&[techo]));
+    }
+
+    #[test]
+    fn codigo_de_salida_con_precedencia() {
+        let ok = Row {
+            name: "a".into(),
+            schema_ok: true,
+            accepted: Some(true),
+            ..Row::default()
+        };
+        let mal = Row {
+            name: "b".into(),
+            accepted: Some(false),
+            ..Row::default()
+        };
+        let techo = Row {
+            name: "c".into(),
+            accepted: Some(true),
+            note: Some("no cabe en el techo de RAM (1 MB)".into()),
+            ..Row::default()
+        };
+        // 0: todas aceptadas; 1: rechazo de puerta o esquema.
+        assert_eq!(codigo_salida(&[ok.clone()], false, false), 0);
+        assert_eq!(codigo_salida(&[ok.clone(), mal.clone()], false, false), 1);
+        // 3 gana a 1 y a 0: el techo manda aunque la calidad acepte.
+        assert_eq!(codigo_salida(&[techo.clone()], false, false), 3);
+        assert_eq!(codigo_salida(&[techo.clone(), mal], false, false), 3);
+        // 2 gana a todo, también al techo y a un rechazo.
+        assert_eq!(codigo_salida(&[ok.clone(), techo.clone()], true, false), 2);
+        // --build-only: 0 solo si todas tienen esquema válido; 2 manda.
+        assert_eq!(codigo_salida(&[ok], false, true), 0);
+        let esq = Row {
+            name: "d".into(),
+            schema_ok: false,
+            ..Row::default()
+        };
+        assert_eq!(codigo_salida(&[esq], false, true), 1);
+        assert_eq!(codigo_salida(&[techo], true, true), 2);
     }
 }

@@ -3756,7 +3756,7 @@ fn cmd_banco(args: BancoArgs) -> ExitCode {
     // fila y en el código de salida (2).
     let mut rows: Vec<bank::Row> = Vec::new();
     let mut construidos: Vec<Option<bank::Build>> = Vec::new();
-    let mut fallo_construccion = false;
+    let mut error_uso = false;
     for c in &candidatas {
         eprintln!("banco: construyendo {}…", c.name);
         match bank::build(c, &args.out_dir) {
@@ -3769,7 +3769,7 @@ fn cmd_banco(args: BancoArgs) -> ExitCode {
                 construidos.push(Some(b));
             }
             Err(e) => {
-                fallo_construccion = true;
+                error_uso = true;
                 eprintln!("banco: no se pudo construir {}: {e}", c.name);
                 rows.push(bank::Row {
                     name: c.name.clone(),
@@ -3797,6 +3797,9 @@ fn cmd_banco(args: BancoArgs) -> ExitCode {
                 argv.push(args.ram_budget_mb.to_string());
             }
             let (code, v, err) = correr_subcomando(&argv);
+            if !matches!(code, Some(0) | Some(1)) {
+                error_uso = true;
+            }
             match v {
                 Some(v) => {
                     let (ok, codes, bpt) = esquema_de(&v);
@@ -3849,6 +3852,9 @@ fn cmd_banco(args: BancoArgs) -> ExitCode {
         }
         eprintln!("banco: evaluando {} en la puerta…", c.name);
         let (code, v, err) = correr_subcomando(&argv);
+        if !matches!(code, Some(0) | Some(1)) {
+            error_uso = true;
+        }
         let Some(v) = v else {
             rows[i].note = Some(format!(
                 "la puerta no devolvió JSON (exit {code:?}): {}",
@@ -3908,6 +3914,9 @@ fn cmd_banco(args: BancoArgs) -> ExitCode {
             if bcode == Some(3) {
                 techo = true;
                 break;
+            }
+            if bcode == Some(2) || bcode.is_none() {
+                error_uso = true;
             }
             if bcode != Some(0) {
                 fallo = Some(format!("bench exit {bcode:?}: {}", primera_linea(&berr)));
@@ -3981,23 +3990,8 @@ fn cmd_banco(args: BancoArgs) -> ExitCode {
         }
     }
 
-    if fallo_construccion {
-        return ExitCode::from(2);
-    }
-    if args.build_only {
-        return if rows.iter().all(|r| r.schema_ok) {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
-        };
-    }
-    if bank::alguna_sin_techo(&rows) {
-        ExitCode::from(3)
-    } else if bank::todas_aceptadas(&rows) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    // Precedencia única 2 → 3 → 1 → 0, dentro de `bank::codigo_salida`.
+    ExitCode::from(bank::codigo_salida(&rows, error_uso, args.build_only))
 }
 
 fn main() -> ExitCode {

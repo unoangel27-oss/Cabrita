@@ -33,7 +33,7 @@
     "exit": 0,
     "started_at": "2026-12-16T18:15:48-04:00",
     "finished_at": "2026-12-16T18:29:17-04:00",
-    "duration_s": 789,
+    "duration_s": 809,
     "environment": {
       "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
       "ram_total_mb": 13810,

@@ -22,7 +22,7 @@ use cabrita::{
     backup_worlds, ensure_subs, extract_subs, format_summary, inspect_report, restore_worlds,
     retrain_worlds, verify_report, verify_subs, UkjFile,
 };
-use cabrita::{gate, schema};
+use cabrita::{bank, gate, schema};
 #[derive(Parser)]
 #[command(
     name = "cabrita",
@@ -60,6 +60,8 @@ enum Command {
     Schema(SchemaArgs),
     /// Puerta de calidad numérica: esquema + perplejidad + top-1 + QA (F5.5)
     Gate(GateArgs),
+    /// Banco de arquitecturas candidatas: construye, mide y compara en una tabla (F5.6)
+    Banco(BancoArgs),
     /// Servidor HTTP compatible OpenAI + GUI embebida
     Serve(ServeArgs),
     /// Operadores de Fase 0: tics, stop-subparameter y continue parameter
@@ -716,6 +718,67 @@ struct GateArgs {
     no_verify_payload: bool,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct BancoArgs {
+    /// Candidata en la forma nombre=manifiesto.json,pesos.ukj (repetible)
+    #[arg(long = "candidata", required = true)]
+    candidatas: Vec<String>,
+    /// Directorio donde se construyen los .ukj del banco
+    #[arg(long, default_value = "out/banco")]
+    out_dir: PathBuf,
+    /// Corpus en UTF-8 con el que se puntúa la perplejidad
+    #[arg(long, required_unless_present = "build_only")]
+    text: Option<PathBuf>,
+    /// Maestro de referencia para el acuerdo top-1 (mismo corpus)
+    #[arg(long, required_unless_present = "build_only")]
+    master: Option<PathBuf>,
+    /// JSONL con prompt, choices y answer (la suite de tareas; la puerta
+    /// puntúa el QA y sin ella ningún candidato puede quedar aceptado)
+    #[arg(long, required_unless_present = "build_only")]
+    qa: Option<PathBuf>,
+    /// Construye y valida el esquema, sin medir ni puntuar
+    #[arg(long)]
+    build_only: bool,
+    #[arg(long, default_value_t = 512)]
+    ctx: usize,
+    /// Tokens generados en cada corrida de bench
+    #[arg(long, default_value_t = 32)]
+    tokens: usize,
+    /// Prompt de las corridas de bench (los modelos pequeños admiten poco contexto)
+    #[arg(
+        long,
+        default_value = "Explain what a transformer is in one paragraph."
+    )]
+    prompt: String,
+    /// Corridas de bench por candidata (la tabla usa la mediana)
+    #[arg(long, default_value_t = 3)]
+    runs: usize,
+    /// Techo de RAM en MB decimales (1 GB = 1000 MB); 0 = sin techo
+    #[arg(long = "ram-budget", default_value_t = 0)]
+    ram_budget_mb: u64,
+    /// Caché LRU de expertes residentes en MB (igual en todas las corridas)
+    #[arg(long, default_value_t = 3072)]
+    expert_cache_mb: usize,
+    /// Expulsa el .ukj de la page cache antes de cada medición
+    #[arg(long)]
+    drop_page_cache: bool,
+    /// Omite la verificación SHA-256 al abrir (más rápido en modelos grandes)
+    #[arg(long)]
+    no_verify_payload: bool,
+    /// Perplejidad máxima admitida
+    #[arg(long, default_value_t = 30.0)]
+    perplexity_max: f64,
+    /// Acuerdo top-1 mínimo con el maestro (0..1)
+    #[arg(long, default_value_t = 0.90)]
+    top1_min: f64,
+    /// Fracción mínima de aciertos QA (0..1)
+    #[arg(long, default_value_t = 0.50)]
+    qa_min: f64,
+    /// Escribe el resultado completo (entorno + filas) en esta ruta JSON
+    #[arg(long)]
+    json: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -3582,6 +3645,361 @@ fn cmd_gate(args: GateArgs) -> ExitCode {
     }
 }
 
+/// Ejecuta un subcomando de este mismo binario y devuelve su código de salida,
+/// su JSON (si lo imprimió) y su stderr para diagnóstico.
+fn correr_subcomando(argv: &[String]) -> (Option<i32>, Option<serde_json::Value>, String) {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return (None, None, format!("no se puede resolver el binario: {e}")),
+    };
+    match std::process::Command::new(exe).args(argv).output() {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let json = serde_json::from_str(&stdout).ok();
+            (out.status.code(), json, stderr)
+        }
+        Err(e) => (
+            None,
+            None,
+            format!("no se pudo ejecutar el subcomando: {e}"),
+        ),
+    }
+}
+
+/// Primera línea del stderr, recortada, para caber en la columna de motivos.
+fn primera_linea(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+/// Extrae del JSON de `gate` (o de `schema`) el esquema, sus códigos y los
+/// bytes activos por token declarados por la aritmética F5.1.
+fn esquema_de(v: &serde_json::Value) -> (bool, Vec<String>, Option<u64>) {
+    let ok = v
+        .pointer("/schema/ok")
+        .or_else(|| v.get("ok"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let codes = v
+        .pointer("/schema/issues")
+        .or_else(|| v.get("issues"))
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.get("code").and_then(|c| c.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bpt = v
+        .pointer("/schema/computed_bytes_per_token")
+        .or_else(|| v.pointer("/schema/declared_bytes_per_token"))
+        .or_else(|| v.get("computed_bytes_per_token"))
+        .and_then(|x| x.as_u64());
+    (ok, codes, bpt)
+}
+
+/// Valor de una métrica con nombre en el array `metrics` de la puerta.
+fn metrica(v: &serde_json::Value, nombre: &str) -> Option<f64> {
+    v.get("metrics")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("name").and_then(|n| n.as_str()) == Some(nombre))?
+        .get("value")?
+        .as_f64()
+}
+
+/// `cabrita banco`: banco de arquitecturas candidatas (F5.6 · ISS-42).
+///
+/// Toma manifiesto + pesos por candidata, construye su `.ukj` y las evalúa a
+/// todas sobre el mismo corpus y el mismo hardware: tok/s (mediana de `runs`
+/// corridas), RSS pico, Cached, bytes activos por token y la calidad de la
+/// puerta F5.5, en una tabla y en un JSON. El esquema y la calidad no se
+/// reinventan: salen de `cabrita schema`/`cabrita gate`, y la medición de
+/// `cabrita bench`.
+///
+/// Códigos de salida: 0 todas aceptadas · 1 alguna rechazada (esquema o
+/// umbrales) · 2 error de uso, E-S o construcción · 3 alguna candidata no
+/// cabe en el techo de RAM.
+fn cmd_banco(args: BancoArgs) -> ExitCode {
+    // Candidatas: nombre=manifiesto,pesos. Los errores de spec o de lectura
+    // del manifiesto son error de uso (2), no una fila de la tabla.
+    let mut candidatas = Vec::new();
+    for spec in &args.candidatas {
+        let mut c = match bank::parse_candidate(spec) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if candidatas
+            .iter()
+            .any(|o: &bank::Candidate| o.name == c.name)
+        {
+            eprintln!("error: nombre de candidata duplicado: {}", c.name);
+            return ExitCode::from(2);
+        }
+        if let Err(e) = bank::load_manifest(&mut c) {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+        candidatas.push(c);
+    }
+
+    // Construcción: un fallo no aborta el banco, pero deja constancia en la
+    // fila y en el código de salida (2).
+    let mut rows: Vec<bank::Row> = Vec::new();
+    let mut construidos: Vec<Option<bank::Build>> = Vec::new();
+    let mut fallo_construccion = false;
+    for c in &candidatas {
+        eprintln!("banco: construyendo {}…", c.name);
+        match bank::build(c, &args.out_dir) {
+            Ok(b) => {
+                rows.push(bank::Row {
+                    name: c.name.clone(),
+                    ukj: Some(b.path.display().to_string()),
+                    ..bank::Row::default()
+                });
+                construidos.push(Some(b));
+            }
+            Err(e) => {
+                fallo_construccion = true;
+                eprintln!("banco: no se pudo construir {}: {e}", c.name);
+                rows.push(bank::Row {
+                    name: c.name.clone(),
+                    note: Some(format!("error de construcción: {e}")),
+                    ..bank::Row::default()
+                });
+                construidos.push(None);
+            }
+        }
+    }
+
+    let comando = std::env::args().collect::<Vec<_>>().join(" ");
+    let (cpu, ram_total_mb) = bank::environment();
+
+    for (i, c) in candidatas.iter().enumerate() {
+        let Some(b) = &construidos[i] else {
+            continue;
+        };
+        let ukj = b.path.to_string_lossy().into_owned();
+
+        if args.build_only {
+            let mut argv = vec!["schema".to_string(), ukj, "--json".to_string()];
+            if args.ram_budget_mb > 0 {
+                argv.push("--ram-budget".to_string());
+                argv.push(args.ram_budget_mb.to_string());
+            }
+            let (code, v, err) = correr_subcomando(&argv);
+            match v {
+                Some(v) => {
+                    let (ok, codes, bpt) = esquema_de(&v);
+                    rows[i].schema_ok = ok;
+                    rows[i].schema_codes = codes;
+                    rows[i].bytes_per_token = bpt;
+                    if !ok {
+                        rows[i].note = Some("rechazada por el esquema".into());
+                    } else {
+                        rows[i].note = Some("construida, sin medir (--build-only)".into());
+                    }
+                }
+                None => {
+                    rows[i].note = Some(format!(
+                        "schema no devolvió JSON (exit {code:?}): {}",
+                        primera_linea(&err)
+                    ));
+                }
+            }
+            continue;
+        }
+
+        // Puerta F5.5: esquema + perplejidad + top-1 + QA, con los mismos
+        // umbrales para todas las candidatas.
+        let text = args.text.as_ref().expect("clap exige --text");
+        let master = args.master.as_ref().expect("clap exige --master");
+        let mut argv: Vec<String> = vec![
+            "gate".into(),
+            ukj.clone(),
+            "--text".into(),
+            text.to_string_lossy().into_owned(),
+            "--master".into(),
+            master.to_string_lossy().into_owned(),
+            "--ctx".into(),
+            args.ctx.to_string(),
+            "--perplexity-max".into(),
+            args.perplexity_max.to_string(),
+            "--top1-min".into(),
+            args.top1_min.to_string(),
+            "--qa-min".into(),
+            args.qa_min.to_string(),
+            "--json".into(),
+        ];
+        if let Some(qa) = &args.qa {
+            argv.push("--qa".into());
+            argv.push(qa.to_string_lossy().into_owned());
+        }
+        if args.no_verify_payload {
+            argv.push("--no-verify-payload".into());
+        }
+        eprintln!("banco: evaluando {} en la puerta…", c.name);
+        let (code, v, err) = correr_subcomando(&argv);
+        let Some(v) = v else {
+            rows[i].note = Some(format!(
+                "la puerta no devolvió JSON (exit {code:?}): {}",
+                primera_linea(&err)
+            ));
+            continue;
+        };
+        let (ok, codes, bpt) = esquema_de(&v);
+        rows[i].schema_ok = ok;
+        rows[i].schema_codes = codes;
+        rows[i].bytes_per_token = bpt;
+        rows[i].accepted = Some(v.get("verdict").and_then(|x| x.as_str()) == Some("accepted"));
+        rows[i].perplexity = metrica(&v, "perplexity");
+        rows[i].top1 = metrica(&v, "top1");
+        rows[i].qa = metrica(&v, "qa");
+        if !ok {
+            rows[i].note = Some("rechazada por el esquema".into());
+            continue;
+        }
+        if code != Some(0) && code != Some(1) {
+            rows[i].note = Some(format!(
+                "error de la puerta (exit {code:?}): {}",
+                primera_linea(&err)
+            ));
+            continue;
+        }
+
+        // Medición: `runs` corridas de bench con idénticos flags; la fila
+        // guarda la mediana y el rango, como en F5.4.
+        let mut serie: Vec<f64> = Vec::new();
+        let mut rss_mb = 0.0f64;
+        let mut cached_bytes: Option<u64> = None;
+        let mut techo = false;
+        let mut fallo: Option<String> = None;
+        for _ in 0..args.runs.max(1) {
+            let mut bargv: Vec<String> = vec![
+                "bench".into(),
+                ukj.clone(),
+                "--json".into(),
+                "--ctx".into(),
+                args.ctx.to_string(),
+                "--tokens".into(),
+                args.tokens.to_string(),
+                "--expert-cache-mb".into(),
+                args.expert_cache_mb.to_string(),
+                "--prompt".into(),
+                args.prompt.clone(),
+            ];
+            if args.ram_budget_mb > 0 {
+                bargv.push("--ram-budget".into());
+                bargv.push(args.ram_budget_mb.to_string());
+            }
+            if args.drop_page_cache {
+                bargv.push("--drop-page-cache".into());
+            }
+            let (bcode, bv, berr) = correr_subcomando(&bargv);
+            if bcode == Some(3) {
+                techo = true;
+                break;
+            }
+            if bcode != Some(0) {
+                fallo = Some(format!("bench exit {bcode:?}: {}", primera_linea(&berr)));
+                break;
+            }
+            let Some(bv) = bv else {
+                fallo = Some(format!("bench no devolvió JSON: {}", primera_linea(&berr)));
+                break;
+            };
+            match bv.pointer("/metrics/tokens_per_s").and_then(|x| x.as_f64()) {
+                Some(t) => serie.push(t),
+                None => {
+                    fallo = Some("bench sin metrics.tokens_per_s".into());
+                    break;
+                }
+            }
+            rss_mb = rss_mb.max(
+                bv.pointer("/metrics/peak_rss_mb")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0),
+            );
+            cached_bytes = bv
+                .pointer("/memory/cached_bytes")
+                .and_then(|x| x.as_u64())
+                .or(cached_bytes);
+        }
+        if techo {
+            rows[i].note = Some(format!(
+                "no cabe en el techo de RAM ({} MB)",
+                args.ram_budget_mb
+            ));
+        } else if let Some(f) = fallo {
+            rows[i].note = Some(f);
+        } else {
+            rows[i].tok_s = bank::stats(&serie).map(|(m, lo, hi)| [m, lo, hi]);
+            rows[i].rss_mb = Some(rss_mb);
+            rows[i].cached_bytes = cached_bytes;
+        }
+    }
+
+    let entorno = bank::Environment {
+        cpu: cpu.clone(),
+        ram_total_mb,
+        drop_page_cache: args.drop_page_cache,
+        runs: args.runs.max(1),
+        ctx: args.ctx,
+        tokens: args.tokens,
+    };
+    println!(
+        "banco: CPU {} · RAM {} MB · ctx {} · {} corrida(s) · page cache purgada: {} · {} candidata(s)",
+        if cpu.is_empty() { "desconocido" } else { &cpu },
+        ram_total_mb,
+        args.ctx,
+        entorno.runs,
+        if args.drop_page_cache { "sí" } else { "no" },
+        rows.len()
+    );
+    println!("{}", bank::table(&rows));
+
+    let salida = serde_json::json!({
+        "command": comando,
+        "environment": entorno,
+        "build_only": args.build_only,
+        "rows": rows,
+    });
+    if let Some(path) = &args.json {
+        let texto = serde_json::to_string_pretty(&salida).unwrap_or_default();
+        if let Err(e) = std::fs::write(path, texto) {
+            eprintln!("error: no se pudo escribir {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if fallo_construccion {
+        return ExitCode::from(2);
+    }
+    if args.build_only {
+        return if rows.iter().all(|r| r.schema_ok) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+    if bank::alguna_sin_techo(&rows) {
+        ExitCode::from(3)
+    } else if bank::todas_aceptadas(&rows) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -3598,6 +4016,7 @@ fn main() -> ExitCode {
         Command::Eval(args) => cmd_eval(args),
         Command::Schema(args) => cmd_schema(args),
         Command::Gate(args) => cmd_gate(args),
+        Command::Banco(args) => cmd_banco(args),
         Command::Serve(args) => cmd_serve(args),
         Command::Tics(args) => cmd_tics(args),
         Command::Vulkan(args) => cmd_vulkan(args),

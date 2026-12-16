@@ -1,4 +1,5 @@
 pub mod arch;
+pub mod bank;
 pub mod budget;
 pub mod chat;
 pub mod checkpoint;

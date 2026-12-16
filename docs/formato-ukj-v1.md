@@ -201,6 +201,12 @@ Exit code `0` = valid (warnings allowed), `1` = invalid, `2` = usage/IO error. `
 
 **Known divergence (reported, not hidden):** `parse_density` (F5.2) also accepts the alias `p_p` and the codes `p9_p`…`p12_p`, which are real densities the converter can write; the validator and the JSON mirror reject them with `UKJ-SCHEMA-103` so that a *manifest* only ever declares the canonical `p1_p`…`p8_p`. Measured numbers for the gate (real gpt-oss-20b candidate + master and the tiny fixture) are in [`benchmarks/results/schema_gate.json`](../benchmarks/results/schema_gate.json).
 
+### Candidate architecture bank (F5.6)
+
+`cabrita banco --candidata <name>=<manifest.json>,<weights.ukj> [--candidata …] --text <corpus> --master <reference> --qa <tasks.jsonl>` builds one `.ukj` per candidate and evaluates all of them **on the same corpus and the same hardware**, printing one comparison table (`candidata · esquema · tok/s (mediana [min-max]) · RSS pico MB · Cached MB · bytes/token · ppl · top1 · qa · veredicto`).
+
+Construction copies the source payload byte for byte (streaming, so an 11.6 GB file never lands in RAM), injects the manifest as `architecture` and recomputes header and trailer; the result is an ordinary `.ukj` that `verify`, `inspect`, `chat`, `schema` and `gate` open as usual. Quality is **not** re-implemented: each row comes from `cabrita gate` (F5.5) and each measurement from `cabrita bench` (n runs, median + range like F5.4). Exit codes: `0` all candidates accepted, `1` some rejected (schema or threshold), `2` usage/IO/build error, `3` some candidate does not fit `--ram-budget`. `--build-only` limits the run to construction + schema (no corpus or master needed), `--json` writes the exact command, the environment (CPU, RAM, ctx, runs, whether the page cache was purged) and the rows. Details in [`fase5-banco-arquitecturas-candidatas.md`](fase5-banco-arquitecturas-candidatas.md); measured numbers in [`benchmarks/results/candidate_bank.json`](../benchmarks/results/candidate_bank.json).
+
 ### Sharding v2
 
 A model can be distributed as N valid `.ukj` parts. Each part repeats the header but lists only its own tensors and adds:
@@ -604,6 +610,16 @@ cargo build --release
 ./target/release/cabrita gate ../out/gpt-oss-20b-p8_p-manifest.ukj \
   --text ../benchmarks/corpus.txt --master ../out/gpt-oss-20b-p8_p.ukj \
   --qa ../benchmarks/qa.jsonl --ctx 512 --json
+
+# candidate architecture bank: build + measure + compare in one table (F5.6)
+./target/release/cabrita banco \
+  --candidata p8=p8.json,../out/olmoe-q2_k-p8_p.ukj \
+  --candidata p1=p1.json,../out/olmoe-q2_k-p1_p.ukj \
+  --text ../benchmarks/corpus.txt --master ../out/olmoe-q2_k-p8_p.ukj \
+  --qa ../benchmarks/qa.jsonl --ctx 512 --runs 3 --drop-page-cache \
+  --json banco.json
+./target/release/cabrita banco --candidata alpha=a.json,../out/model.ukj \
+  --out-dir out/banco --build-only --json build.json   # solo construir y validar
 ./target/release/cabrita serve ../out/olmoe-q2_k-p1_p.ukj \
   --addr 127.0.0.1:8080 --ctx 512 --worlds ../worlds/olmoe.json
 

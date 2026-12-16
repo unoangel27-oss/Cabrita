@@ -2397,18 +2397,15 @@ fn cli_verify_reversal_es_cierto_aunque_el_tic_cambie_la_salida() {
 /// Copia `tiny-olmoe-continue.ukj` y le añade un manifiesto que describe el
 /// contenido real del fixture (1 capa · hidden 4 · vocab 260), con
 /// `active_bytes_per_token` declarado (`0` = no declarado).
-fn fixture_with_true_manifest(dir: &Path, name: &str, declared: u64) -> PathBuf {
-    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
-    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-    let mut header: serde_json::Value =
-        serde_json::from_slice(&bytes[88..88 + header_len]).unwrap();
-    let payload = bytes[88 + header_len..bytes.len() - 32].to_vec();
+/// Manifiesto coherente con el contenido real del fixture (1 capa · hidden 4
+/// · vocab 260), con `active_bytes_per_token` declarado (`0` = no declarado).
+fn manifiesto_true(declared: u64) -> serde_json::Value {
     let quant = serde_json::json!({
         "attn_q": "F32", "attn_k": "F32", "attn_v": "F32", "attn_o": "F32",
         "expert_gate": "F32", "expert_up": "F32", "expert_down": "F32",
         "router": "F32",
     });
-    header["architecture"] = serde_json::json!({
+    serde_json::json!({
         "version": 1,
         "kind": "moe",
         "hidden": 4,
@@ -2433,7 +2430,16 @@ fn fixture_with_true_manifest(dir: &Path, name: &str, declared: u64) -> PathBuf 
             "post_attention_norm": false,
             "quant": quant,
         }],
-    });
+    })
+}
+
+fn fixture_with_true_manifest(dir: &Path, name: &str, declared: u64) -> PathBuf {
+    let bytes = fs::read(fixture("tiny-olmoe-continue.ukj")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&bytes[88..88 + header_len]).unwrap();
+    let payload = bytes[88 + header_len..bytes.len() - 32].to_vec();
+    header["architecture"] = manifiesto_true(declared);
     let path = dir.join(name);
     write_ukj_file(&path, header, &payload);
     path
@@ -2729,6 +2735,254 @@ fn cli_gate_rechaza_antes_de_medir_si_el_esquema_falla() {
         .map(|i| i["code"].as_str().unwrap())
         .collect();
     assert!(codes.contains(&"UKJ-SCHEMA-203"), "{codes:?}");
+}
+
+/// Columnas que exige el criterio de cierre del banco (F5.6).
+const COLUMNAS_BANCO: [&str; 10] = [
+    "candidata",
+    "esquema",
+    "tok/s (mediana [min-max])",
+    "RSS pico MB",
+    "Cached MB",
+    "bytes/token",
+    "ppl",
+    "top1",
+    "qa",
+    "veredicto",
+];
+
+#[test]
+fn cli_banco_construye_mide_y_acepta() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, qa) = gate_inputs(dir.path());
+    // El manifiesto va suelto: el banco inyecta el JSON en el .ukj construido.
+    let manifiesto = dir.path().join("alpha.json");
+    fs::write(
+        &manifiesto,
+        serde_json::to_string_pretty(&manifiesto_true(4688)).unwrap(),
+    )
+    .unwrap();
+    let outdir = dir.path().join("out");
+    let salida = dir.path().join("banco.json");
+    let candidata = format!("alpha={},{}", manifiesto.display(), model.display());
+
+    let (code, out) = run_cli(&[
+        "banco",
+        "--candidata",
+        &candidata,
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        model.to_str().unwrap(),
+        "--qa",
+        qa.to_str().unwrap(),
+        "--out-dir",
+        outdir.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--perplexity-max",
+        "400",
+        "--prompt",
+        "hola",
+        "--runs",
+        "2",
+        "--tokens",
+        "8",
+        "--json",
+        salida.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "debe aceptar: {out}");
+    for h in COLUMNAS_BANCO {
+        assert!(out.contains(h), "falta la columna {h}:\n{out}");
+    }
+    assert!(out.contains("ACEPTADO"), "{out}");
+
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&salida).unwrap()).unwrap();
+    let row = &v["rows"][0];
+    assert_eq!(row["name"], "alpha", "{v}");
+    assert_eq!(row["schema_ok"], true, "{v}");
+    assert_eq!(row["accepted"], true, "{v}");
+    assert_eq!(row["bytes_per_token"], 4688, "{v}");
+    // n corridas: la fila guarda [mediana, mínimo, máximo].
+    assert_eq!(row["tok_s"].as_array().unwrap().len(), 3, "{v}");
+    let serie = row["tok_s"].as_array().unwrap();
+    let (m, lo, hi) = (
+        serie[0].as_f64().unwrap(),
+        serie[1].as_f64().unwrap(),
+        serie[2].as_f64().unwrap(),
+    );
+    assert!(lo <= m && m <= hi, "mediana fuera del rango: {v}");
+    assert!(row["rss_mb"].as_f64().unwrap() > 0.0, "{v}");
+    assert!(row["cached_bytes"].as_u64().unwrap() > 0, "{v}");
+    assert_eq!(v["environment"]["runs"], 2, "{v}");
+    assert_eq!(v["environment"]["drop_page_cache"], false, "{v}");
+    assert!(
+        !v["environment"]["cpu"].as_str().unwrap_or("").is_empty(),
+        "el entorno debe dejar constancia del hardware: {v}"
+    );
+
+    // El .ukj construido es un contenedor normal: verify y schema lo abren.
+    let construido = outdir.join("alpha.ukj");
+    let (vc, vout) = run_cli(&["verify", construido.to_str().unwrap()]);
+    assert_eq!(vc, 0, "el construido debe verificar: {vout}");
+    let (sc, sout) = run_cli(&["schema", construido.to_str().unwrap(), "--json"]);
+    assert_eq!(sc, 0, "{sout}");
+    let sv: serde_json::Value = serde_json::from_str(&sout).unwrap();
+    assert_eq!(sv["ok"], true, "{sout}");
+    assert_eq!(sv["computed_bytes_per_token"], 4688, "{sout}");
+}
+
+#[test]
+fn cli_banco_build_only_valida_sin_medir() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let manifiesto = dir.path().join("alpha.json");
+    fs::write(
+        &manifiesto,
+        serde_json::to_string_pretty(&manifiesto_true(4688)).unwrap(),
+    )
+    .unwrap();
+    let outdir = dir.path().join("out");
+    let salida = dir.path().join("banco.json");
+    let candidata = format!("alpha={},{}", manifiesto.display(), model.display());
+
+    // Sin --text/--master/--qa: el modo construcción no pide corpus.
+    let (code, out) = run_cli(&[
+        "banco",
+        "--candidata",
+        &candidata,
+        "--out-dir",
+        outdir.to_str().unwrap(),
+        "--build-only",
+        "--json",
+        salida.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("válido"), "{out}");
+    assert!(out.contains("sin medir"), "{out}");
+
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&salida).unwrap()).unwrap();
+    assert_eq!(v["build_only"], true, "{v}");
+    let row = &v["rows"][0];
+    assert_eq!(row["schema_ok"], true, "{v}");
+    assert_eq!(row["bytes_per_token"], 4688, "{v}");
+    assert!(row.get("tok_s").is_none(), "no debe medir: {v}");
+}
+
+#[test]
+fn cli_banco_rechaza_manifiesto_incoherente() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, qa) = gate_inputs(dir.path());
+    // Doble de lo que calcula la aritmética F5.1: UKJ-SCHEMA-201.
+    let manifiesto = dir.path().join("mal.json");
+    fs::write(
+        &manifiesto,
+        serde_json::to_string_pretty(&manifiesto_true(9376)).unwrap(),
+    )
+    .unwrap();
+    let outdir = dir.path().join("out");
+    let salida = dir.path().join("banco.json");
+    let candidata = format!("beta={},{}", manifiesto.display(), model.display());
+
+    let (code, out) = run_cli(&[
+        "banco",
+        "--candidata",
+        &candidata,
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        model.to_str().unwrap(),
+        "--qa",
+        qa.to_str().unwrap(),
+        "--out-dir",
+        outdir.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--perplexity-max",
+        "400",
+        "--prompt",
+        "hola",
+        "--runs",
+        "1",
+        "--json",
+        salida.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "el esquema inválido rechaza el banco: {out}");
+    assert!(out.contains("UKJ-SCHEMA-201"), "{out}");
+    assert!(out.contains("rechazada por el esquema"), "{out}");
+
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&salida).unwrap()).unwrap();
+    let row = &v["rows"][0];
+    assert_eq!(row["schema_ok"], false, "{v}");
+    assert_eq!(row["schema_codes"][0], "UKJ-SCHEMA-201", "{v}");
+    // Un candidato que no pasa el esquema no se llega a medir.
+    assert!(row.get("tok_s").is_none(), "{v}");
+    // La puerta sí emitió veredicto: rechazó antes de tocar el modelo.
+    assert_eq!(row["accepted"], false, "{v}");
+    // Los bytes/token sí salen: es lo que recalcula el esquema.
+    assert_eq!(row["bytes_per_token"], 4688, "{v}");
+}
+
+#[test]
+fn cli_banco_rechaza_por_techo_de_ram() {
+    let dir = tempdir().unwrap();
+    let model = fixture("tiny-olmoe-continue.ukj");
+    let (text, qa) = gate_inputs(dir.path());
+    let manifiesto = dir.path().join("alpha.json");
+    fs::write(
+        &manifiesto,
+        serde_json::to_string_pretty(&manifiesto_true(4688)).unwrap(),
+    )
+    .unwrap();
+    let outdir = dir.path().join("out");
+    let salida = dir.path().join("banco.json");
+    let candidata = format!("alpha={},{}", manifiesto.display(), model.display());
+
+    // 1 MB no cubre ni la caché de expertos: bench sale con 3 (F5.4).
+    let (code, out) = run_cli(&[
+        "banco",
+        "--candidata",
+        &candidata,
+        "--text",
+        text.to_str().unwrap(),
+        "--master",
+        model.to_str().unwrap(),
+        "--qa",
+        qa.to_str().unwrap(),
+        "--out-dir",
+        outdir.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--perplexity-max",
+        "400",
+        "--prompt",
+        "hola",
+        "--runs",
+        "1",
+        "--ram-budget",
+        "1",
+        "--json",
+        salida.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 3, "el techo de RAM sale con 3: {out}");
+    assert!(out.contains("techo de RAM"), "{out}");
+    assert!(
+        !out.contains("0.0000"),
+        "sin medir no se pinta un cero: {out}"
+    );
+
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&salida).unwrap()).unwrap();
+    let row = &v["rows"][0];
+    assert!(
+        row["note"].as_str().unwrap().contains("techo de RAM"),
+        "{v}"
+    );
+    assert!(row.get("tok_s").is_none(), "{v}");
+    // La puerta sí corrió y aceptó: el techo corta la medición, no la calidad.
+    assert_eq!(row["accepted"], true, "{v}");
+    assert_eq!(v["environment"]["drop_page_cache"], false, "{v}");
 }
 
 #[test]

@@ -161,7 +161,33 @@
               "computed_bytes_per_token": 2296974780},
    "lectura": "candidato y maestro comparten pesos (la variante con manifiesto produce el mismo token argmax que el maestro en las 60 posiciones, por eso top-1 = 60/60); la perplejidad 10,04 sobre 59 tokens queda por debajo de 30 y el QA acierta 8 de 10 sobre las 10 preguntas"
   },
-  "real_gpt_oss_reject": null
+  "real_gpt_oss_reject": {
+   "command": "cabrita gate out/gpt-oss-20b-p8_p-manifest.ukj --text /tmp/opencode/f55/corpus-300.txt --master out/gpt-oss-20b-p8_p.ukj --qa benchmarks/qa.jsonl --ctx 512 --perplexity-max 5 --json",
+   "command_notes": "mismo corpus, mismo maestro y mismos flags que real_gpt_oss_accept; solo cambia el umbral de perplejidad (5 en vez de 30). Lanzada 13:50:33 -04, terminó 14:58 → ~68 min de wall; exit capturado en el fichero de la corrida",
+   "exit": 1,
+   "verdict": "rejected",
+   "executed": true,
+   "tokens": 59,
+   "thresholds": {
+    "perplexity_max": 5.0,
+    "top1_min": 0.9,
+    "qa_min": 0.5
+   },
+   "metrics": [
+    {"name": "perplexity", "threshold": 5.0, "value": 10.042317346924198, "pass": false},
+    {"name": "top1", "threshold": 0.9, "value": 1.0, "pass": true, "note": "60/60 posiciones"},
+    {"name": "qa", "threshold": 0.5, "value": 0.800000011920929, "pass": true, "note": "8/10"}
+   ],
+   "schema": {
+    "ok": true,
+    "checks": 1399,
+    "errors": 0,
+    "warnings": 0,
+    "declared_bytes_per_token": 2296974780,
+    "computed_bytes_per_token": 2296974780
+   },
+   "lectura": "rechazo por umbral: la perplejidad mide 10,042317346924198, idéntica byte a byte a la de la corrida de aceptación (dos corridas independientes, mismo valor), y 10,04 > 5; top-1 y QA siguen pasando, así que la única métrica que rechaza es la perplejidad"
+  }
  },
  "caveats": [
   "La perplejidad del fixture tiny (259,89) no es calidad real: el fixture tiene pesos aleatorios; sirve para probar que la puerta mide, compara y rechaza con números.",

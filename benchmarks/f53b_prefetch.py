@@ -15,6 +15,12 @@ La ruta real es `cabrita chat <file> --prompt hi --max-tokens 1 --ctx 64
 --no-memory --json --no-stream --temperature 0` (verificación SHA-256 de
 payload y trailer activa por defecto). Cada repetición usa un fichero frío y
 las variantes se ejecutan en orden barajado con semilla fija por repetición.
+
+Por defecto `--subs` se deriva de `--ukj` (mismo nombre con extensión `.subs`)
+y, si aún no existe, el script lo regenera con el binario actual:
+`cabrita subs extract <ukj> --out <subs> --force`. El binario previo a F5.3.b
+para la suite `bench_no_hash` es opcional: se pasa con `--baseline-bin <ruta>`
+y, si no se indica, esa comparación se omite con un aviso.
 """
 
 import argparse
@@ -33,9 +39,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 UKJ = ROOT / "out" / "olmoe-q2_k-p8_p.ukj"
-SUBS = Path("/tmp/opencode/iss43/olmoe.subs")
 DEFAULT_BIN = ROOT / "rust" / "target" / "release" / "cabrita"
-DEFAULT_BASELINE_BIN = Path("/tmp/opencode/iss43/cabrita-baseline-prof")
 DEFAULT_OUT = ROOT / "benchmarks" / "results" / "f53b_subs_prefetch.json"
 
 PAGE = 4096
@@ -432,9 +436,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n", type=int, default=9)
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
-    parser.add_argument("--baseline-bin", type=Path, default=DEFAULT_BASELINE_BIN)
+    parser.add_argument(
+        "--baseline-bin",
+        type=Path,
+        default=None,
+        help=(
+            "binario previo a F5.3.b para la suite bench_no_hash; si se omite, "
+            "esa comparación no se ejecuta"
+        ),
+    )
     parser.add_argument("--ukj", type=Path, default=UKJ)
-    parser.add_argument("--subs", type=Path, default=SUBS)
+    parser.add_argument(
+        "--subs",
+        type=Path,
+        default=None,
+        help="mapa .subs; por defecto <ukj>.subs y se regenera si no existe",
+    )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--seed", type=int, default=20261217)
     parser.add_argument(
@@ -446,10 +463,40 @@ def main() -> int:
     if not args.bin.is_file():
         print(f"no existe el binario {args.bin}", file=sys.stderr)
         return 2
-    for path in (args.ukj, args.subs):
-        if not path.is_file():
-            print(f"no existe el modelo {path}", file=sys.stderr)
+    if not args.ukj.is_file():
+        print(
+            f"no existe el modelo {args.ukj}; colócalo ahí o pasa --ukj <ruta>",
+            file=sys.stderr,
+        )
+        return 2
+    if args.subs is None:
+        args.subs = args.ukj.with_suffix(".subs")
+    subs_generated = False
+    subs_extract_command = None
+    if not args.subs.is_file():
+        args.subs.parent.mkdir(parents=True, exist_ok=True)
+        subs_extract_command = [
+            str(args.bin),
+            "subs",
+            "extract",
+            str(args.ukj),
+            "--out",
+            str(args.subs),
+            "--force",
+        ]
+        print(
+            f"generando {args.subs}: {' '.join(subs_extract_command)}",
+            file=sys.stderr,
+        )
+        proc = subprocess.run(subs_extract_command, capture_output=True, text=True)
+        if proc.returncode != 0 or not args.subs.is_file():
+            print(
+                f"no se pudo generar el modelo {args.subs} "
+                f"(exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}",
+                file=sys.stderr,
+            )
             return 2
+        subs_generated = True
 
     n = args.n
 
@@ -533,9 +580,14 @@ def main() -> int:
             "env": {"CABRITA_SUBS_PREFETCH": "0"},
         },
     ]
-    baseline_missing = False
+    baseline_omitted = False
     if not args.skip_bench_baseline:
-        if args.baseline_bin.is_file():
+        if args.baseline_bin is None:
+            baseline_omitted = True
+        elif not args.baseline_bin.is_file():
+            print(f"no existe el binario baseline {args.baseline_bin}", file=sys.stderr)
+            return 2
+        else:
             variants_bench.append(
                 {
                     "name": "subs_baseline_old",
@@ -545,8 +597,6 @@ def main() -> int:
                     "env": {},
                 }
             )
-        else:
-            baseline_missing = True
 
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     result = {
@@ -558,15 +608,19 @@ def main() -> int:
         "binaries": {
             "current": str(args.bin),
             "baseline_pre_optimization": (
-                None
-                if args.skip_bench_baseline or baseline_missing
-                else str(args.baseline_bin)
+                str(args.baseline_bin)
+                if args.baseline_bin is not None
+                and not args.skip_bench_baseline
+                and args.baseline_bin.is_file()
+                else None
             ),
         },
         "files": {
             "ukj": file_info(args.ukj),
             "subs": file_info(args.subs),
         },
+        "subs_generated_by_script": subs_generated,
+        "subs_extract_command": subs_extract_command,
         "protocol": {
             "cold_cache": (
                 "por repetición y antes de lanzar el proceso: mmap(2) de solo "
@@ -641,21 +695,31 @@ def main() -> int:
                     "env": {"CABRITA_SUBS_PREFETCH": "0"},
                     "args": bench_args,
                 },
-                {
-                    "name": "subs_baseline_old",
-                    "target": "subs",
-                    "env": {},
-                    "args": bench_args,
-                    "binary": "baseline_pre_optimization",
-                },
-            ],
+            ]
+            + (
+                [
+                    {
+                        "name": "subs_baseline_old",
+                        "target": "subs",
+                        "env": {},
+                        "args": bench_args,
+                        "binary": "baseline_pre_optimization",
+                    }
+                ]
+                if args.baseline_bin is not None and not args.skip_bench_baseline
+                else []
+            ),
         },
         "n_per_variant": n,
     }
-    if baseline_missing:
-        result["warnings"] = [
-            f"baseline bin no encontrado: {args.baseline_bin}; se omite bench no-hash baseline"
-        ]
+    warnings = []
+    if baseline_omitted:
+        warnings.append(
+            "sin --baseline-bin: se omite bench no-hash baseline "
+            "(usa --baseline-bin <binario pre-F5.3.b> para incluirlo)"
+        )
+    if warnings:
+        result["warnings"] = warnings
 
     result["suites"] = {}
     result["suites"]["chat_real"] = run_suite(

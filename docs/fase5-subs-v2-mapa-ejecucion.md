@@ -158,6 +158,15 @@ eliminó (ver abajo).
 Protocolo y datos crudos: [`benchmarks/f53b_prefetch.py`](../benchmarks/f53b_prefetch.py)
 con `python3 benchmarks/f53b_prefetch.py --n 9`, resultados en
 [`benchmarks/results/f53b_subs_prefetch.json`](../benchmarks/results/f53b_subs_prefetch.json).
+El script deriva `out/olmoe-q2_k-p8_p.subs` de `out/olmoe-q2_k-p8_p.ukj` y lo
+regenera con `cabrita subs extract` si no existe; `--baseline-bin` es opcional
+(sin ese flag omite la suite `bench_no_hash` del binario previo con un aviso).
+Prueba rápida de punta a punta documentada:
+
+```sh
+python3 benchmarks/f53b_prefetch.py --n 1 --out /tmp/opencode/f53b_smoke.json
+```
+
 Antes de lanzar cada proceso se evacúa el fichero con `mmap` +
 `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` y se verifica
 con `mincore(2)` que quedan 0 páginas residentes (sin root). Comando real:
@@ -212,8 +221,9 @@ justifique el coste; la ruta real ya está caliente por el hash.
 Suite `bench_no_hash` del mismo JSON: `cabrita bench <file> --prompt hi --tokens
 1 --ctx 64 --json --drop-page-cache` abre sin hashear (`open`, no
 `open_with_verify`), así que aísla la carga del parseo y del resto. El binario
-viejo es `/tmp/opencode/iss43/cabrita-baseline-prof`, compilado desde `3d0cae1`
-con los cronómetros de `CABRITA_OPEN_PROFILE`, antes de F5.3.b; el nuevo es el
+viejo es un build previo a F5.3.b desde `3d0cae1` con los cronómetros de
+`CABRITA_OPEN_PROFILE`, y se pasa al script con `--baseline-bin <ruta>`; sin
+ese flag la suite se omite y el script sigue funcionando. El nuevo es el
 binario release actual. Mismo protocolo de evacuación externa que arriba.
 
 | Variante sin hash | n | Carga mediana (rango) ms | Carga media ms | Parseo+validación+embebida mediano ms |

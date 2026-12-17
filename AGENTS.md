@@ -24,7 +24,11 @@ cargo fmt --check
 PYTHONPATH=. python3 -m unittest discover -s tests -t .   # 54 tests
 
 # Medida F5.3.b (desde la raíz; ~15 min, n=9 por variante)
+# Deriva/regenera out/olmoe-q2_k-p8_p.subs desde el .ukj si falta;
+# --baseline-bin (binario pre-F5.3.b) es opcional y sin él omite esa suite.
 python3 benchmarks/f53b_prefetch.py --n 9
+# Prueba rápida de punta a punta (n=1, salida temporal)
+python3 benchmarks/f53b_prefetch.py --n 1 --out /tmp/opencode/f53b_smoke.json
 
 # Documentación (desde la raíz)
 mkdocs build --strict   # genera site/, ignorado por git

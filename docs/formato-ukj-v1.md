@@ -531,8 +531,10 @@ significant regression. The old header-size difference is 1,767,464 B vs
 1,348,220 B (+419,244 B, from the preamble length field).
 
 Raw samples, commands and protocol: `benchmarks/results/f53b_subs_prefetch.json`
-and `benchmarks/f53b_prefetch.py`; historical F5.3 n=3 data remains in
-`benchmarks/results/subs_v2.json`.
+and `benchmarks/f53b_prefetch.py`; the script derives `<ukj>.subs` (and
+regenerates it with `cabrita subs extract` if missing), while `--baseline-bin`
+is optional and its suite is omitted with a warning when absent. Historical
+F5.3 n=3 data remains in `benchmarks/results/subs_v2.json`.
 
 
 ## 5. Integrity and rejection

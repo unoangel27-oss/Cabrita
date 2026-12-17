@@ -462,39 +462,78 @@ the file invalid.
 
 ### 4.2 Prefetch from the map
 
-The map lets the runtime advise the kernel to read ahead the expert copies in
-load order (`MADV_WILLNEED`, whole expert set, budget in bytes). It is
-**opt-in**, because the measurement below shows it does not pay on NVMe:
+The runtime builds a per-layer prefetch plan from the `.subs` v2 map: expert
+slabs (`role=expert`) are grouped by layer in `load_order`; when layer L starts,
+`MADV_WILLNEED` is issued for the slabs of the next enabled layer so they overlap
+with L. Layer 0 is not prefetched because it is needed immediately. It is
+**opt-in** because the F5.3.b measurements show no measurable gain:
 
 | Variable | Effect |
 | --- | --- |
-| `CABRITA_SUBS_PREFETCH=1` | enables the prefetch (off by default) |
-| `CABRITA_PREFETCH_MB` | budget in MB of expert bytes to advise (default 2048) |
+| `CABRITA_SUBS_PREFETCH=1` | enables the per-layer prefetch (off by default) |
+| `CABRITA_PREFETCH_MB` | budget per layer in decimal MB when enabled (default 64 = 64,000,000 B; `0` disables it) |
 
-Measured with `out/olmoe-q2_k-p8_p.ukj` (2,562 MB payload, 1560 subparameters,
-p8_p/q2_k) on a Ryzen 7 5825U, 13.5 GB RAM, NVMe, release build, page cache
-dropped before each repetition, `cabrita bench --prompt hi --tokens 1 --ctx 64
---drop-page-cache`:
+The budget of each layer is additionally capped at half its expert bytes: slabs
+are taken in load order and the plan stops at the first slab that does not fit,
+so no layer is ever prefetched whole and the total advised can never reach the
+whole expert set. For OLMoE it advises 928,604,160 B out of 2,332,033,024 B of
+expert bytes (39.8%). With `CABRITA_SUBS_PREFETCH=1`, `CABRITA_PREFETCH_MB=64`
+the plan takes one slab of 40,000,000 B per layer in the unit test; the real
+model uses its actual slab sizes (5.5–7.2 MB).
 
-| Run | Prefill median (ms) | Range (ms) | Load median (ms) |
-| --- | --- | --- | --- |
-| `.ukj` | 6376.1 | 5639–7250 | 62.0 |
-| `.subs` v2 | 6316.3 | 5547–6548 | 80.5 |
-| `.subs` v2 + prefetch | 6556.1 | 6492–6837 | 90.2 |
+Measured with `out/olmoe-q2_k-p8_p.ukj` and a `.subs` v2 extracted from it
+(2,562,329,332 B and 2,562,748,576 B; headers 1,348,220 B and 1,767,464 B),
+Ryzen 7 5825U, 14.48 decimal GB RAM (13.5 GiB), Linux 6.14.0-37-generic,
+release build. Before each process the target file is evicted with `mmap` +
+`madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` and verified
+with `mincore(2)` to have 0 resident pages (no root). Real route: `cabrita chat
+<file> --prompt hi --max-tokens 1 --ctx 64 --no-memory --json --no-stream
+--temperature 0` with default SHA-256 verification, n=9 per variant, shuffled
+order, Welch two-sided approximate t:
 
-Prefill from the `.subs` is 0.9 % faster than from the `.ukj`, which is inside
-the run-to-run spread (±3 %): the honest reading is that the layout alone does
-not move the needle at this scale. Prefetching the whole expert set costs
-+3.8 % prefill, so it stays off. Loading is 18 ms slower, most likely because the v2 header embeds the full
-UKJ header: 1,767,464 B in the `.subs` against 1,348,220 B in the
-`.ukj` (+419,244 B, read from the header-length field of the preamble of
-`out/olmoe-q2_k-p8_p.ukj` and of a `.subs` regenerated with
-`cabrita subs extract`); that attribution is not measured separately. What the map does
-buy is deterministic and was not possible before: the model runs from the
-`.subs` alone, with no `.ukj` present (it still hashes the whole file and
-walks the entry list on open, exactly like the `.ukj` path).
+| Run (default hash) | n | Load median (range) ms | Load mean ms | Prefill median (range) ms | Prefill mean ms |
+| --- | ---: | --- | ---: | --- | ---: |
+| `.ukj` | 9 | 9061.0 (8290.5–9448.1) | 9015.2 | 4969.2 (4447.0–6407.9) | 5208.2 |
+| `.subs` v2, prefetch off (default) | 9 | 9145.6 (7837.0–9873.9) | 9019.9 | 5105.5 (4303.1–5723.4) | 5061.1 |
+| `.subs` v2, prefetch on (64 MB/layer) | 9 | 9171.4 (8558.0–9371.9) | 9069.0 | 4637.0 (4446.2–6238.3) | 4914.6 |
 
-The raw runs are in `benchmarks/results/subs_v2.json`.
+`.subs` off vs `.ukj`: load +4.7 ms mean (t=0.021; p=0.983), prefill −147.0 ms
+(t=−0.554; p=0.588). Prefetch on vs off: load +49.1 ms (t=0.246; p=0.810),
+prefill −146.5 ms (t=−0.547; p=0.593). None is significant. Hashing dominates
+load (~8.97–9.07 s median) and leaves the payload in page cache, so the later
+prefill no longer reads the disk. Forcing cold weights after the hash with
+`--drop-page-cache` gives prefill 5953.5 ms median (5864.6–7181.5) with
+prefetch on vs 6227.9 ms (5770.2–6569.0) off: −50.2 ms mean (t=−0.301;
+p=0.768), again not significant. The prefetch stays off by default; it is
+implemented and bounded, not a measured win on this route.
+
+The F5.3 load regression was the embedded UKJ header being parsed twice
+(`SubsHeader` parsed it as `Value`, cloned it and parsed it again with
+`from_value`). F5.3.b stores `ukj_header` as raw JSON (`Box<RawValue>`) and
+parses it once to `Header`; `into_standalone_header` consumes the `.subs`
+without cloning. With unverified open (`cabrita bench ... --json
+--drop-page-cache`, `CABRITA_OPEN_PROFILE=1`, same external cold eviction,
+n=9):
+
+| Run (no hash) | n | Load median (range) ms | Load mean ms | Parse+validate+embedded median ms |
+| --- | ---: | --- | ---: | ---: |
+| `.ukj` | 9 | 60.0 (49.9–93.5) | 64.8 | 13.3 |
+| `.subs` v2 new | 9 | 65.9 (41.1–99.2) | 67.6 | 14.2 |
+| `.subs` v2 old (pre-F5.3.b) | 9 | 87.4 (57.6–112.8) | 87.3 | 32.6 |
+
+Old `.subs` vs `.ukj`: +22.5 ms mean load (t=2.919; p=0.010), with
+parse+validate+embedded explaining +20.8 ms (t=7.782; p<0.001) and `rest` not
+significant (−1.3 ms; p=0.680). New vs old `.subs`: −19.7 ms mean load
+(t=−2.036; p=0.060, borderline), parse+validate+embedded −17.1 ms
+(t=−5.413; p=0.0001: parse −10.6 ms, embedded −6.3 ms), rest unchanged
+(p=0.790). New `.subs` vs `.ukj`: +2.8 ms mean (t=0.313; p=0.759), no
+significant regression. The old header-size difference is 1,767,464 B vs
+1,348,220 B (+419,244 B, from the preamble length field).
+
+Raw samples, commands and protocol: `benchmarks/results/f53b_subs_prefetch.json`
+and `benchmarks/f53b_prefetch.py`; historical F5.3 n=3 data remains in
+`benchmarks/results/subs_v2.json`.
+
 
 ## 5. Integrity and rejection
 

@@ -10,6 +10,7 @@ pub mod format;
 pub mod gate;
 pub mod gemv;
 pub mod inspect;
+pub mod loadprof;
 pub mod memory;
 pub mod model;
 pub mod operators;

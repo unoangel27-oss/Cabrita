@@ -1416,6 +1416,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
     } else {
         eprintln!("aviso: payload no verificado (--no-verify-payload)");
     }
+    let load_start = std::time::Instant::now();
     let mut session = match open_session(&args.file, args.ctx, args.system.clone(), verify) {
         Ok(s) => s,
         Err(e) => {
@@ -1423,6 +1424,7 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     let memory_path = if args.no_memory {
         None
     } else {
@@ -1684,6 +1686,8 @@ fn cmd_chat(args: ChatArgs) -> ExitCode {
                 }
                 if args.json {
                     print_json(&serde_json::json!({
+                        "load_ms": load_ms,
+                        "prefetch_advised_bytes": session.model.prefetch_advised_bytes(),
                         "response": response,
                         "metrics": metrics,
                         "tics_actions": session.model.tics_actions(),
@@ -2292,6 +2296,12 @@ fn cmd_bench(args: BenchArgs) -> ExitCode {
             if args.json {
                 print_json(&serde_json::json!({
                     "load_ms": load_ms,
+                    "prefetch_advised_bytes": session.model.prefetch_advised_bytes(),
+                    "prefetch": {
+                        "budget_bytes": session.model.prefetch_plan_bytes().0,
+                        "expert_bytes": session.model.prefetch_plan_bytes().1,
+                        "advised_bytes": session.model.prefetch_advised_bytes(),
+                    },
                     "response": response,
                     "metrics": metrics,
                     "backend": args.backend,

@@ -262,7 +262,7 @@ pub fn extract_subs(
                 m
             },
         }),
-        ukj_header: Some(serde_json::to_value(&ukj.header)?),
+        ukj_header: Some(serde_json::value::to_raw_value(&ukj.header)?),
         entries: planned
             .iter()
             .map(|e| SubsEntry {

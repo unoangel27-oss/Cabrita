@@ -9,6 +9,7 @@ use crate::format::{
     validate_header, validate_subtree_index, Header, ALIGN, MAGIC, SUBS_MAGIC, SUBS_VERSION,
     SUBS_VERSION_MIN, VERSION,
 };
+use crate::loadprof::PhaseTimer;
 
 #[derive(Debug, Clone)]
 pub struct UkjFile {
@@ -19,8 +20,11 @@ pub struct UkjFile {
 impl UkjFile {
     pub fn open(path: &Path, verify_payload: bool, verify_trailer: bool) -> Result<Self> {
         let container = read_container(path, MAGIC, VERSION, verify_payload, verify_trailer)?;
+        let parse_timer = PhaseTimer::parse();
         let header: Header = serde_json::from_slice(&container.header_bytes)
             .map_err(|e| Error::new(format!("{}: cabecera JSON inválida: {e}", path.display())))?;
+        drop(parse_timer);
+        let _validate_timer = PhaseTimer::validate();
         validate_header(&header, container.payload_len)?;
         if !header.densities.subtrees.is_empty() {
             // El tamaño del índice se mide sobre la cabecera tal como se
@@ -176,9 +180,10 @@ pub struct SubsHeader {
     pub source: SubsSource,
     #[serde(default)]
     pub execution: Option<SubsExecution>,
-    /// Copia de la cabecera UKJ original: permite ejecutar solo con el .subs.
+    /// Copia de la cabecera UKJ original en JSON crudo: permite ejecutar solo
+    /// con el .subs sin pagar su parseo dos veces (se parsea una vez a `Header`).
     #[serde(default)]
-    pub ukj_header: Option<serde_json::Value>,
+    pub ukj_header: Option<Box<serde_json::value::RawValue>>,
     pub entries: Vec<SubsEntry>,
 }
 
@@ -186,6 +191,8 @@ pub struct SubsHeader {
 pub struct SubsFile {
     pub container: Container,
     pub header: SubsHeader,
+    /// Cabecera UKJ embebida ya parseada una sola vez al abrir el `.subs`.
+    embedded_header: Option<Header>,
 }
 
 impl SubsFile {
@@ -198,8 +205,11 @@ impl SubsFile {
             verify_payload,
             verify_trailer,
         )?;
+        let parse_timer = PhaseTimer::parse();
         let header: SubsHeader = serde_json::from_slice(&container.header_bytes)
             .map_err(|e| Error::new(format!("{}: cabecera .subs inválida: {e}", path.display())))?;
+        drop(parse_timer);
+        let validate_timer = PhaseTimer::validate();
         if header.format != "SUBS" {
             return Err(Error::new(format!(
                 "{}: la cabecera no declara format=SUBS",
@@ -318,6 +328,7 @@ impl SubsFile {
                 )));
             }
         }
+        let mut embedded_header: Option<Header> = None;
         if v2 {
             if orders.len() != header.entries.len()
                 || orders.iter().any(|o| *o as usize >= header.entries.len())
@@ -347,22 +358,28 @@ impl SubsFile {
                     path.display()
                 )));
             }
-            let Some(embedded) = &header.ukj_header else {
+            let Some(embedded_raw) = &header.ukj_header else {
                 return Err(Error::new(format!(
                     "{}: .subs v2 sin cabecera UKJ embebida",
                     path.display()
                 )));
             };
+            // La cabecera embebida se parsea una sola vez a `Header`: no se
+            // guarda como `Value` ni se vuelve a recorrer al ejecutar solo.
+            drop(validate_timer);
+            let embedded_timer = PhaseTimer::embedded();
+            let embedded: Header = serde_json::from_str(embedded_raw.get()).map_err(|e| {
+                Error::new(format!(
+                    "{}: cabecera UKJ embebida inválida: {e}",
+                    path.display()
+                ))
+            })?;
+            drop(embedded_timer);
+            let _validate_timer = PhaseTimer::validate();
             // Cada entrada debe existir en el índice embebido: el mapa no puede
             // inventar copias que el modelo no declara.
-            let declarados: std::collections::HashSet<&str> = embedded["tensors"]
-                .as_array()
-                .map(|ts| {
-                    ts.iter()
-                        .filter_map(|t| t["name"].as_str())
-                        .collect::<std::collections::HashSet<&str>>()
-                })
-                .unwrap_or_default();
+            let declarados: std::collections::HashSet<&str> =
+                embedded.tensors.iter().map(|t| t.name.as_str()).collect();
             for e in &header.entries {
                 if !declarados.contains(e.tensor.as_str()) {
                     return Err(Error::new(format!(
@@ -373,8 +390,13 @@ impl SubsFile {
                     )));
                 }
             }
+            embedded_header = Some(embedded);
         }
-        Ok(Self { container, header })
+        Ok(Self {
+            container,
+            header,
+            embedded_header,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -390,54 +412,80 @@ impl SubsFile {
             ));
         }
         let embedded = self
-            .header
-            .ukj_header
-            .as_ref()
+            .embedded_header
+            .clone()
             .ok_or_else(|| Error::new("el .subs no embebe la cabecera UKJ"))?;
-        let mut header: Header = serde_json::from_value(embedded.clone())
-            .map_err(|e| Error::new(format!("cabecera UKJ embebida inválida: {e}")))?;
-        if header.model.id != self.header.model_id {
-            return Err(Error::new("la cabecera embebida pertenece a otro model_id"));
-        }
-        header.payload.length = self.container.payload_len;
-        header.payload.sha256 = Some(self.container.payload_sha.clone());
+        retarget_standalone_header(&self.container, &self.header, embedded)
+    }
 
-        let mut by_tensor: std::collections::HashMap<&str, Vec<&SubsEntry>> =
-            std::collections::HashMap::new();
-        for e in &self.header.entries {
-            by_tensor.entry(e.tensor.as_str()).or_default().push(e);
+    /// Como [`Self::standalone_header`] pero consume el `.subs` y evita clonar
+    /// la cabecera embebida. Devuelve también las partes del `.subs` para que
+    /// el motor lea el mapa de ejecución sin volver a abrir nada.
+    pub fn into_standalone_header(self) -> Result<(Header, SubsHeader, Container)> {
+        let SubsFile {
+            container,
+            header,
+            embedded_header,
+        } = self;
+        if header.version < 2 {
+            return Err(Error::new(
+                "el .subs v1 no contiene mapa de ejecución; regenéralo con 'cabrita subs extract'",
+            ));
         }
-        for t in &mut header.tensors {
-            let mut list = by_tensor
-                .remove(t.name.as_str())
-                .ok_or_else(|| Error::new(format!("tensor '{}' sin entradas .subs", t.name)))?;
-            list.sort_by_key(|e| e.index);
-            if list.len() != t.subs.len() || list.is_empty() {
+        let embedded =
+            embedded_header.ok_or_else(|| Error::new("el .subs no embebe la cabecera UKJ"))?;
+        let expanded = retarget_standalone_header(&container, &header, embedded)?;
+        Ok((expanded, header, container))
+    }
+}
+
+fn retarget_standalone_header(
+    container: &Container,
+    subs: &SubsHeader,
+    mut header: Header,
+) -> Result<Header> {
+    let _embedded_timer = PhaseTimer::embedded();
+    if header.model.id != subs.model_id {
+        return Err(Error::new("la cabecera embebida pertenece a otro model_id"));
+    }
+    header.payload.length = container.payload_len;
+    header.payload.sha256 = Some(container.payload_sha.clone());
+
+    let mut by_tensor: std::collections::HashMap<&str, Vec<&SubsEntry>> =
+        std::collections::HashMap::new();
+    for e in &subs.entries {
+        by_tensor.entry(e.tensor.as_str()).or_default().push(e);
+    }
+    for t in &mut header.tensors {
+        let mut list = by_tensor
+            .remove(t.name.as_str())
+            .ok_or_else(|| Error::new(format!("tensor '{}' sin entradas .subs", t.name)))?;
+        list.sort_by_key(|e| e.index);
+        if list.len() != t.subs.len() || list.is_empty() {
+            return Err(Error::new(format!(
+                "tensor '{}': {} entradas .subs para {} subparámetros",
+                t.name,
+                list.len(),
+                t.subs.len()
+            )));
+        }
+        let base = list[0].offset;
+        let mut total = 0u64;
+        for (i, (s, e)) in t.subs.iter_mut().zip(list.iter()).enumerate() {
+            if e.index as usize != i {
                 return Err(Error::new(format!(
-                    "tensor '{}': {} entradas .subs para {} subparámetros",
-                    t.name,
-                    list.len(),
-                    t.subs.len()
+                    "tensor '{}': índices .subs no consecutivos",
+                    t.name
                 )));
             }
-            let base = list[0].offset;
-            let mut total = 0u64;
-            for (i, (s, e)) in t.subs.iter_mut().zip(list.iter()).enumerate() {
-                if e.index as usize != i {
-                    return Err(Error::new(format!(
-                        "tensor '{}': índices .subs no consecutivos",
-                        t.name
-                    )));
-                }
-                s.byte_offset = e.offset - base;
-                s.nbytes = e.nbytes;
-                total += e.nbytes;
-            }
-            t.offset = base;
-            t.nbytes = total;
+            s.byte_offset = e.offset - base;
+            s.nbytes = e.nbytes;
+            total += e.nbytes;
         }
-        Ok(header)
+        t.offset = base;
+        t.nbytes = total;
     }
+    Ok(header)
 }
 
 /// Roles arquitectónicos que el mapa `.subs` v2 acepta. Los comparte el

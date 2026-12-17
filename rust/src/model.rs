@@ -40,6 +40,22 @@ pub(crate) const MADV_DONTNEED: i32 = 4;
 /// streaming capa a capa con `MADV_DONTNEED`.
 pub const DEFAULT_EXPERT_CACHE_MB: usize = 3072;
 
+/// El prefetch por slab es opt-in (`CABRITA_SUBS_PREFETCH=1`): en F5.3.b no
+/// mejoró de forma medible ni la ruta real (el hash ya deja el fichero en page
+/// cache) ni el prefill frío tras `--drop-page-cache`. El presupuesto se puede
+/// ajustar con `CABRITA_PREFETCH_MB` (64 MB decimales por capa por defecto).
+fn prefetch_enabled() -> bool {
+    matches!(std::env::var("CABRITA_SUBS_PREFETCH").as_deref(), Ok("1"))
+}
+
+/// Presupuesto por capa en MB decimales (`CABRITA_PREFETCH_MB`).
+fn prefetch_budget_mb() -> u64 {
+    std::env::var("CABRITA_PREFETCH_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PREFETCH_MB)
+}
+
 fn expert_cache_bytes() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -545,6 +561,94 @@ pub enum ModelType {
     GptOss,
 }
 
+/// Presupuesto por defecto del prefetch por slab: 64 MB decimales.
+pub const DEFAULT_PREFETCH_MB: u64 = 64;
+/// Tope del presupuesto por capa: nunca más de la mitad de los bytes de
+/// expertos de esa capa, así que ninguna capa se precarga entera y el total
+/// aconsejado no puede llegar nunca al conjunto completo de expertos.
+const MAX_PREFETCH_FRACTION_DIV: u64 = 2;
+
+impl PrefetchPlan {
+    /// Agrupa por capa los slabs de expertos (entradas `role=expert`) en orden
+    /// de carga. El presupuesto se expresa en MB decimales; además de ese
+    /// techo, cada capa se recorta a la mitad de sus bytes de expertos.
+    fn from_entries(entries: &[crate::reader::SubsEntry], budget_mb: u64) -> Self {
+        Self::with_budget(entries, budget_mb.saturating_mul(1_000_000))
+    }
+
+    fn with_budget(entries: &[crate::reader::SubsEntry], requested: u64) -> Self {
+        let mut grouped: std::collections::BTreeMap<usize, Vec<&crate::reader::SubsEntry>> =
+            std::collections::BTreeMap::new();
+        for e in entries {
+            if e.role != "expert" || e.nbytes == 0 {
+                continue;
+            }
+            if let Some(layer) = tensor_layer(&e.tensor) {
+                grouped.entry(layer).or_default().push(e);
+            }
+        }
+        let total_bytes: u64 = grouped
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|e| e.nbytes)
+            .sum();
+        let budget = if requested == 0 || total_bytes == 0 {
+            0
+        } else {
+            requested.min(total_bytes / MAX_PREFETCH_FRACTION_DIV)
+        };
+        let layers_len = grouped.keys().next_back().map_or(0, |m| m + 1);
+        let mut layers: Vec<Vec<(u64, u64)>> = vec![Vec::new(); layers_len];
+        for (layer, mut list) in grouped {
+            list.sort_by_key(|e| e.load_order);
+            layers[layer] = list.into_iter().map(|e| (e.offset, e.nbytes)).collect();
+        }
+        Self {
+            layers,
+            budget,
+            total_bytes,
+        }
+    }
+
+    fn budget_bytes(&self) -> u64 {
+        self.budget
+    }
+
+    fn total_expert_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Prefijo de slabs de una capa que cabe en `budget` bytes lógicos, en
+    /// orden de carga. El presupuesto efectivo de la capa se recorta a la
+    /// mitad de sus bytes de expertos. Se detiene en el primer slab que no
+    /// cabe.
+    fn take_for_layer(&self, layer: usize, budget: u64) -> (&[(u64, u64)], u64) {
+        let Some(slabs) = self.layers.get(layer) else {
+            return (&[], 0);
+        };
+        let layer_bytes: u64 = slabs.iter().map(|&(_, len)| len).sum();
+        let budget = budget.min(layer_bytes / MAX_PREFETCH_FRACTION_DIV);
+        let mut used = 0u64;
+        let mut n = 0usize;
+        for &(_, len) in slabs {
+            if len == 0 || used.saturating_add(len) > budget {
+                break;
+            }
+            used += len;
+            n += 1;
+        }
+        (&slabs[..n], used)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrefetchPlan {
+    /// Por capa: slabs `(offset relativo al payload, bytes)` en orden de carga.
+    layers: Vec<Vec<(u64, u64)>>,
+    budget: u64,
+    total_bytes: u64,
+}
+
 pub struct OlmoeModel {
     pub ukj: UkjFile,
     parts: Vec<PartData>,
@@ -593,10 +697,11 @@ pub struct OlmoeModel {
     profile_norm_ns: Cell<u64>,
     profile_layer_ns: Cell<u64>,
     profile_moe_ns: Cell<u64>,
-    /// Rangos del payload .subs v2 (offset, bytes, capa) en orden de carga,
-    /// para prefetch con `MADV_WILLNEED` antes del primer prefill.
-    prefetch_ranges: Vec<(u64, u64, Option<usize>)>,
-    prefetch_done: Cell<bool>,
+    /// Plan de prefetch por capa: slabs de expertos en orden de carga y
+    /// presupuesto por capa (`CABRITA_PREFETCH_MB`, 64 MB decimales por defecto).
+    prefetch: PrefetchPlan,
+    prefetch_advised: RefCell<Vec<bool>>,
+    prefetch_bytes_advised: Cell<u64>,
 }
 
 impl OlmoeModel {
@@ -615,7 +720,21 @@ impl OlmoeModel {
         verify_payload: bool,
         verify_trailer: bool,
     ) -> Result<Self> {
-        let (primary, prefetch_ranges, execution_map, subs_version) =
+        crate::loadprof::reset();
+        let started = Instant::now();
+        let result = Self::open_with_verify_inner(path, verify_payload, verify_trailer);
+        if result.is_ok() {
+            crate::loadprof::finish(started.elapsed());
+        }
+        result
+    }
+
+    fn open_with_verify_inner(
+        path: &Path,
+        verify_payload: bool,
+        verify_trailer: bool,
+    ) -> Result<Self> {
+        let (primary, prefetch, execution_map, subs_version) =
             Self::open_primary(path, verify_payload, verify_trailer)?;
         // F5.1: un manifiesto de arquitectura incoherente no debe llegar a
         // ejecutar el modelo. `inspect`/`verify` sí pueden abrirlo y señalar
@@ -958,8 +1077,9 @@ impl OlmoeModel {
             profile_norm_ns: Cell::new(0),
             profile_layer_ns: Cell::new(0),
             profile_moe_ns: Cell::new(0),
-            prefetch_ranges,
-            prefetch_done: Cell::new(false),
+            prefetch_advised: RefCell::new(vec![false; prefetch.layers.len()]),
+            prefetch_bytes_advised: Cell::new(0),
+            prefetch,
         })
     }
 
@@ -969,12 +1089,7 @@ impl OlmoeModel {
         path: &Path,
         verify_payload: bool,
         verify_trailer: bool,
-    ) -> Result<(
-        UkjFile,
-        Vec<(u64, u64, Option<usize>)>,
-        Vec<ExecutionMapEntry>,
-        Option<u32>,
-    )> {
+    ) -> Result<(UkjFile, PrefetchPlan, Vec<ExecutionMapEntry>, Option<u32>)> {
         let mut f = File::open(path)
             .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", path.display())))?;
         let mut magic = [0u8; 4];
@@ -983,17 +1098,20 @@ impl OlmoeModel {
         drop(f);
         if &magic == SUBS_MAGIC {
             let subs = SubsFile::open(path, verify_payload, verify_trailer)?;
-            let mut header = subs.standalone_header()?;
+            let (mut header, subs_header, container) = subs.into_standalone_header()?;
             // El .subs siempre es un único fichero, aunque el .ukj de origen
             // estuviera partido: todos los fragmentos ya están fusionados.
             header.partes = None;
             header.parte = None;
-            validate_header(&header, subs.container.payload_len)?;
-            if let Some(manifest) = &header.architecture {
-                crate::arch::validate(manifest)?;
+            {
+                let _validate_timer = crate::loadprof::PhaseTimer::validate();
+                validate_header(&header, container.payload_len)?;
+                if let Some(manifest) = &header.architecture {
+                    crate::arch::validate(manifest)?;
+                }
             }
-            let execution_map: Vec<ExecutionMapEntry> = if subs.header.version >= 2 {
-                subs.header
+            let execution_map: Vec<ExecutionMapEntry> = if subs_header.version >= 2 {
+                subs_header
                     .entries
                     .iter()
                     .map(|e| ExecutionMapEntry {
@@ -1009,87 +1127,106 @@ impl OlmoeModel {
             } else {
                 Vec::new()
             };
-            // El mapa de ejecución ordena la precarga: solo expertos, en su
-            // orden de carga lógica, con un techo de bytes configurable.
-            // Los offsets de las entradas v2 son relativos al payload .subs.
-            let mut prefetch: Vec<(u64, u64, Option<usize>)> = Vec::new();
-            if subs.header.version >= 2 {
-                let budget_mb: u64 = std::env::var("CABRITA_PREFETCH_MB")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(2048);
-                let mut budget = budget_mb.saturating_mul(1024 * 1024);
-                let mut entries: Vec<&crate::reader::SubsEntry> = subs
-                    .header
-                    .entries
-                    .iter()
-                    .filter(|e| e.role == "expert" && e.nbytes > 0)
-                    .collect();
-                entries.sort_by_key(|e| e.load_order);
-                for e in entries {
-                    if e.nbytes > budget {
-                        continue;
-                    }
-                    prefetch.push((e.offset, e.nbytes, tensor_layer(&e.tensor)));
-                    budget -= e.nbytes;
-                }
-            }
+            // El mapa de ejecución ordena el prefetch por capa: solo expertos,
+            // agrupados por capa, en orden de carga y con presupuesto por capa
+            // (`CABRITA_PREFETCH_MB`, 64 MB decimal por defecto).
+            let prefetch = if subs_header.version >= 2 && prefetch_enabled() {
+                PrefetchPlan::from_entries(&subs_header.entries, prefetch_budget_mb())
+            } else {
+                PrefetchPlan::default()
+            };
             return Ok((
-                UkjFile {
-                    container: subs.container,
-                    header,
-                },
+                UkjFile { container, header },
                 prefetch,
                 execution_map,
-                Some(subs.header.version),
+                Some(subs_header.version),
             ));
         }
         Ok((
             UkjFile::open(path, verify_payload, verify_trailer)?,
-            Vec::new(),
+            PrefetchPlan::default(),
             Vec::new(),
             None,
         ))
     }
 
-    /// Precarga el mapa de ejecución del `.subs` v2 antes del primer prefill.
-    /// Está desactivada por defecto: en las medidas de F5.3 (`benchmarks/
-    /// results/subs_v2.json`) el `MADV_WILLNEED` de todo el conjunto de
-    /// expertos no mejora el prefill y añade E/S. Se activa a mano con
-    /// `CABRITA_SUBS_PREFETCH=1`. Devuelve los bytes aconsejados.
-    pub fn prefetch_execution_map(&self) -> u64 {
-        if self.prefetch_ranges.is_empty() || self.prefetch_done.replace(true) {
+    /// Advierte `MADV_WILLNEED` para los slabs de expertos de la siguiente
+    /// capa habilitada, en orden de carga y sin pasar del presupuesto
+    /// (`CABRITA_PREFETCH_MB`, 64 MB decimales por capa por defecto).
+    ///
+    /// Se llama al entrar en cada capa y pide la siguiente: los slabs de
+    /// `L+1` se solapan con el cálculo de `L`. Cada capa se precarga como
+    /// mucho una vez, nunca se pide entera (el presupuesto se recorta a la
+    /// mitad de sus expertos) y la capa 0 no se precarga porque se necesita
+    /// de inmediato. Devuelve los bytes aconsejados en esta llamada.
+    pub fn prefetch_next_layer(&self, current_layer: usize) -> u64 {
+        let budget = self.prefetch.budget_bytes();
+        if budget == 0 || self.experts_frozen() {
             return 0;
         }
-        if !matches!(std::env::var("CABRITA_SUBS_PREFETCH").as_deref(), Ok("1")) {
-            return 0;
+        let layers_len = self.prefetch.layers.len();
+        let mut next = None;
+        for l in (current_layer + 1)..layers_len {
+            if self.layer_enabled(l) && !self.prefetch.layers[l].is_empty() {
+                next = Some(l);
+                break;
+            }
         }
-        if self.experts_frozen() {
+        let Some(next) = next else {
             return 0;
+        };
+        let Some(part) = self.parts.first() else {
+            return 0;
+        };
+        {
+            let mut advised = self.prefetch_advised.borrow_mut();
+            if next >= advised.len() || advised[next] {
+                return 0;
+            }
+            advised[next] = true;
         }
         let page = PAGE_SIZE as usize;
+        let (slabs, _) = self.prefetch.take_for_layer(next, budget);
+        let mut remaining = budget;
         let mut touched = 0u64;
-        for &(offset, len, layer) in &self.prefetch_ranges {
-            if let Some(l) = layer {
-                if !self.layer_enabled(l) {
-                    continue;
-                }
-            }
-            let Some(part) = self.parts.first() else {
+        for &(offset, len) in slabs {
+            let Some(start) = part.payload_offset.checked_add(offset as usize) else {
                 break;
             };
-            let start = part.payload_offset + offset as usize;
+            let Some(raw_end) = start.checked_add(len as usize) else {
+                break;
+            };
+            let Some(end) = raw_end.checked_add(page - 1).map(|v| v & !(page - 1)) else {
+                break;
+            };
             let aligned = start & !(page - 1);
-            let end = (start + len as usize + page - 1) & !(page - 1);
-            if end <= aligned {
-                continue;
+            let span = end.saturating_sub(aligned) as u64;
+            if span == 0 || span > remaining {
+                break;
             }
             let ptr = unsafe { part.mmap.as_ptr().add(aligned) as *mut std::ffi::c_void };
-            if unsafe { madvise_range(ptr, end - aligned, MADV_WILLNEED) } == 0 {
-                touched += (end - aligned) as u64;
+            if unsafe { madvise_range(ptr, span as usize, MADV_WILLNEED) } != 0 {
+                break;
             }
+            remaining -= span;
+            touched += span;
         }
+        self.prefetch_bytes_advised
+            .set(self.prefetch_bytes_advised.get() + touched);
         touched
+    }
+
+    /// Bytes aconsejados con `MADV_WILLNEED` desde la apertura.
+    pub fn prefetch_advised_bytes(&self) -> u64 {
+        self.prefetch_bytes_advised.get()
+    }
+
+    /// (presupuesto por capa, bytes totales de expertos del plan) en bytes.
+    pub fn prefetch_plan_bytes(&self) -> (u64, u64) {
+        (
+            self.prefetch.budget_bytes(),
+            self.prefetch.total_expert_bytes(),
+        )
     }
 
     pub fn config(&self) -> &OlmoeConfig {
@@ -2484,7 +2621,6 @@ impl OlmoeModel {
                 cache.capacity
             )));
         }
-        self.prefetch_execution_map();
         let n = tokens.len();
         let hidden = self.cfg.hidden;
         let start_pos = cache.len;
@@ -2501,6 +2637,7 @@ impl OlmoeModel {
             if !self.layer_enabled(layer) {
                 continue;
             }
+            self.prefetch_next_layer(layer);
             self.layer_forward_batch(layer, &mut h, start_pos, n, cache)?;
             if self.gptoss.is_some() && stream_layers() && !self.expert_cache.borrow().enabled() {
                 self.madvise_layer_experts(layer, MADV_DONTNEED);
@@ -2515,7 +2652,6 @@ impl OlmoeModel {
     }
 
     pub fn forward_token(&mut self, token: u32, cache: &mut KvCache) -> Result<Vec<f32>> {
-        self.prefetch_execution_map();
         self.tick_tics();
         if cache.len >= cache.capacity {
             return Err(Error::new(format!(
@@ -2529,6 +2665,7 @@ impl OlmoeModel {
             if !self.layer_enabled(layer) {
                 continue;
             }
+            self.prefetch_next_layer(layer);
             h = self.layer_forward(layer, &h, pos, cache)?;
             // Streaming por bloques: en gpt-oss cada capa se procesa y sus
             // expertos se sueltan antes de pasar a la siguiente, de modo que
@@ -3726,6 +3863,89 @@ mod tests {
 
     fn slab(bytes: usize) -> Vec<(usize, usize, usize)> {
         vec![(0, 0, bytes)]
+    }
+
+    fn prefetch_entry(
+        tensor: &str,
+        offset: u64,
+        nbytes: u64,
+        load_order: u32,
+    ) -> crate::reader::SubsEntry {
+        crate::reader::SubsEntry {
+            tensor: tensor.to_string(),
+            index: 0,
+            offset,
+            nbytes,
+            sha256: "0".repeat(64),
+            role: "expert".to_string(),
+            affinity: "experts".to_string(),
+            density: Some("p8_p".to_string()),
+            load_order,
+            row_start: 0,
+            row_count: 0,
+        }
+    }
+
+    #[test]
+    fn prefetch_plan_agrupa_por_capa_respeta_orden_y_presupuesto() {
+        let entries = vec![
+            prefetch_entry("blk.0.ffn_down_exps.weight", 0, 10, 5),
+            prefetch_entry("blk.0.ffn_gate_exps.weight", 10, 10, 2),
+            prefetch_entry("blk.1.ffn_down_exps.weight", 20, 15, 9),
+            prefetch_entry("blk.1.ffn_up_exps.weight", 35, 15, 7),
+            // Un no-experto no entra en el plan.
+            crate::reader::SubsEntry {
+                tensor: "token_embd.weight".to_string(),
+                role: "embedding".to_string(),
+                affinity: "embedding".to_string(),
+                ..prefetch_entry("token_embd.weight", 50, 100, 0)
+            },
+        ];
+        let plan = PrefetchPlan::with_budget(&entries, 1_000_000);
+        assert_eq!(plan.total_expert_bytes(), 50);
+        // La suma de presupuestos por capa nunca supera la mitad de expertos.
+        assert_eq!(plan.budget_bytes(), 25);
+
+        // Capa 0 en orden de carga (order 2 antes que 5) y sin superar la
+        // mitad de la capa (20/2 = 10): entra un slab y se para.
+        let (s0, u0) = plan.take_for_layer(0, 25);
+        assert_eq!(s0, &[(10, 10)]);
+        assert_eq!(u0, 10);
+        // Si el primer slab no cabe, se para; no se salta a otro más pequeño.
+        let (s_none, u_none) = plan.take_for_layer(0, 5);
+        assert!(s_none.is_empty());
+        assert_eq!(u_none, 0);
+        // Capa 1: la mitad son 15 B; entra el slab de order 7 y no el segundo.
+        let (s1, u1) = plan.take_for_layer(1, 25);
+        assert_eq!(s1, &[(35, 15)]);
+        assert_eq!(u1, 15);
+
+        // MB decimales: 64 MB = 64.000.000 B, no MiB. Cuatro slabs de 40 MB
+        // por capa: el presupuesto de 64 MB solo deja entrar uno por capa.
+        let mut large = Vec::new();
+        for layer in 0..2u64 {
+            for slab in 0..4u64 {
+                let offset = (layer * 4 + slab) * 40_000_000;
+                large.push(prefetch_entry(
+                    &format!("blk.{layer}.ffn_gate_exps.weight"),
+                    offset,
+                    40_000_000,
+                    (layer * 4 + slab) as u32,
+                ));
+            }
+        }
+        let p64 = PrefetchPlan::from_entries(&large, DEFAULT_PREFETCH_MB);
+        assert_eq!(DEFAULT_PREFETCH_MB, 64);
+        assert_eq!(p64.budget_bytes(), 64_000_000);
+        let (slabs0, used0) = p64.take_for_layer(0, p64.budget_bytes());
+        assert_eq!(slabs0, &[(0, 40_000_000)]);
+        assert_eq!(used0, 40_000_000);
+        // Ninguna capa se precarga completa: como mucho la mitad de su capa.
+        for layer in 0..2 {
+            let (slabs, used) = p64.take_for_layer(layer, p64.budget_bytes());
+            assert!(used <= 160_000_000 / MAX_PREFETCH_FRACTION_DIV);
+            assert!(slabs.len() < 4);
+        }
     }
 
     #[test]

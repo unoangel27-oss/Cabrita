@@ -1,0 +1,5942 @@
+{
+ "issue": "ISS-43 · F5.3.b · prefetch por slab/capa y desglose de carga del .subs",
+ "date": "2026-12-17",
+ "started": "2026-12-17T11:53:22-0400",
+ "hardware": {
+  "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
+  "logical_cpus": 16,
+  "ram_bytes": 14481272832,
+  "ram_gb_decimal": 14.48,
+  "kernel": "6.14.0-37-generic",
+  "machine": "x86_64"
+ },
+ "python": "3.12.3",
+ "binaries": {
+  "current": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+  "baseline_pre_optimization": "/tmp/opencode/iss43/cabrita-baseline-prof"
+ },
+ "files": {
+  "ukj": {
+   "path": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+   "magic": "UKJ1",
+   "version": 1,
+   "bytes": 2562329332,
+   "header_bytes": 1348220
+  },
+  "subs": {
+   "path": "/tmp/opencode/iss43/olmoe.subs",
+   "magic": "SUBS",
+   "version": 2,
+   "bytes": 2562748576,
+   "header_bytes": 1767464,
+   "extraction_command": "rust/target/release/cabrita subs extract out/olmoe-q2_k-p8_p.ukj --out /tmp/opencode/iss43/olmoe.subs --force",
+   "origin_ukj_sha256_matches": true
+  }
+ },
+ "protocol": {
+  "cold_cache": "por repetición y antes de lanzar el proceso: mmap(2) de solo lectura, madvise(MADV_DONTNEED), posix_fadvise(POSIX_FADV_DONTNEED), mincore(2) con 0 páginas residentes verificadas; aborta si queda alguna. Sin root (no se escribe /proc/sys/vm/drop_caches).",
+  "real_route": "chat con verificación SHA-256 por defecto (payload y trailer); hash lee el fichero completo y deja el payload en page cache, igual que en el uso real.",
+  "cold_prefill": "chat con --drop-page-cache: tras abrir y hashear, vacía la page cache interna del modelo antes del prefill para medir el prefetch con pesos fríos.",
+  "order": "variantes en orden barajado con random.Random(seed + rep); se guarda la semilla y cada muestra cruda.",
+  "t_test": "diferencia de medias con t de Welch aproximada (dos colas), sin recortar atípicos; el p-valor se integra numéricamente."
+ },
+ "matrix": {
+  "chat_real": [
+   {
+    "name": "ukj",
+    "target": "ukj",
+    "env": {},
+    "args": [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0"
+    ]
+   },
+   {
+    "name": "subs_prefetch_on",
+    "target": "subs",
+    "env": {
+     "CABRITA_SUBS_PREFETCH": "1",
+     "CABRITA_PREFETCH_MB": "64"
+    },
+    "args": [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0"
+    ]
+   },
+   {
+    "name": "subs_prefetch_off",
+    "target": "subs",
+    "env": {
+     "CABRITA_SUBS_PREFETCH": "0"
+    },
+    "args": [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0"
+    ]
+   }
+  ],
+  "chat_cold_prefill": [
+   {
+    "name": "subs_prefetch_on",
+    "target": "subs",
+    "env": {
+     "CABRITA_SUBS_PREFETCH": "1",
+     "CABRITA_PREFETCH_MB": "64"
+    },
+    "args": [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0",
+     "--drop-page-cache"
+    ]
+   },
+   {
+    "name": "subs_prefetch_off",
+    "target": "subs",
+    "env": {
+     "CABRITA_SUBS_PREFETCH": "0"
+    },
+    "args": [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0",
+     "--drop-page-cache"
+    ]
+   }
+  ],
+  "bench_no_hash": [
+   {
+    "name": "ukj",
+    "target": "ukj",
+    "env": {},
+    "args": [
+     "bench",
+     "--prompt",
+     "hi",
+     "--tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--json",
+     "--drop-page-cache"
+    ]
+   },
+   {
+    "name": "subs_new",
+    "target": "subs",
+    "env": {
+     "CABRITA_SUBS_PREFETCH": "0"
+    },
+    "args": [
+     "bench",
+     "--prompt",
+     "hi",
+     "--tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--json",
+     "--drop-page-cache"
+    ]
+   },
+   {
+    "name": "subs_baseline_old",
+    "target": "subs",
+    "env": {},
+    "args": [
+     "bench",
+     "--prompt",
+     "hi",
+     "--tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--json",
+     "--drop-page-cache"
+    ],
+    "binary": "baseline_pre_optimization"
+   }
+  ]
+ },
+ "n_per_variant": 9,
+ "suites": {
+  "chat_real": {
+   "command": "cabrita chat <target> --prompt hi --max-tokens 1 --ctx 64 --no-memory --json --no-stream --temperature 0",
+   "extra_args": [
+    [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0"
+    ],
+    [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0"
+    ],
+    [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0"
+    ]
+   ],
+   "n_per_variant": 9,
+   "variants": {
+    "ukj": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 9060.976,
+       "mean": 9015.21,
+       "min": 8290.525,
+       "max": 9448.14,
+       "stdev": 360.052
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 4969.243,
+       "mean": 5208.176,
+       "min": 4447.026,
+       "max": 6407.881,
+       "stdev": 631.705
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 404.338,
+       "mean": 426.278,
+       "min": 321.981,
+       "max": 518.818,
+       "stdev": 77.169
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 5441.52,
+       "mean": 5634.578,
+       "min": 4769.166,
+       "max": 6911.231,
+       "stdev": 697.302
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 15604.415,
+       "mean": 15500.735,
+       "min": 14089.32,
+       "max": 16369.576,
+       "stdev": 723.845
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 0,
+       "mean": 0.0,
+       "min": 0,
+       "max": 0,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 19.892,
+       "mean": 13.032,
+       "min": 3.398,
+       "max": 22.585,
+       "stdev": 8.911
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 8974.54,
+       "mean": 8938.346,
+       "min": 8241.092,
+       "max": 9324.145,
+       "stdev": 346.413
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 19.204,
+       "mean": 16.958,
+       "min": 9.757,
+       "max": 21.085,
+       "stdev": 4.567
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.127,
+       "mean": 0.125,
+       "min": 0.068,
+       "max": 0.182,
+       "stdev": 0.038
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 0.0,
+       "mean": 0.0,
+       "min": 0.0,
+       "max": 0.0,
+       "stdev": 0.0
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 47.729,
+       "mean": 46.709,
+       "min": 29.084,
+       "max": 80.089,
+       "stdev": 15.716
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 9060.943,
+       "mean": 9015.17,
+       "min": 8290.494,
+       "max": 9448.085,
+       "stdev": 360.047
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 19.335,
+       "mean": 17.083,
+       "min": 9.833,
+       "max": 21.267,
+       "stdev": 4.601
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.036,
+       "mean": 0.04,
+       "min": 0.027,
+       "max": 0.057,
+       "stdev": 0.012
+      }
+     }
+    },
+    "subs_prefetch_on": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 9171.439,
+       "mean": 9068.999,
+       "min": 8558.04,
+       "max": 9371.931,
+       "stdev": 233.817
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 4637.001,
+       "mean": 4914.612,
+       "min": 4446.215,
+       "max": 6238.318,
+       "stdev": 640.353
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 388.693,
+       "mean": 410.309,
+       "min": 357.959,
+       "max": 549.521,
+       "stdev": 63.581
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 5030.725,
+       "mean": 5325.039,
+       "min": 4805.512,
+       "max": 6787.918,
+       "stdev": 679.883
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 15227.901,
+       "mean": 15331.91,
+       "min": 14706.832,
+       "max": 16373.565,
+       "stdev": 563.093
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 928604160,
+       "mean": 928604160.0,
+       "min": 928604160,
+       "max": 928604160,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 20.767,
+       "mean": 15.549,
+       "min": 4.024,
+       "max": 21.593,
+       "stdev": 8.349
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 9074.702,
+       "mean": 8976.789,
+       "min": 8492.765,
+       "max": 9281.468,
+       "stdev": 227.47
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 8.196,
+       "mean": 8.214,
+       "min": 5.877,
+       "max": 9.464,
+       "stdev": 0.983
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.719,
+       "mean": 0.707,
+       "min": 0.499,
+       "max": 0.801,
+       "stdev": 0.097
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 17.076,
+       "mean": 16.474,
+       "min": 11.99,
+       "max": 17.656,
+       "stdev": 1.734
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 48.144,
+       "mean": 51.219,
+       "min": 41.893,
+       "max": 61.532,
+       "stdev": 6.362
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 9171.379,
+       "mean": 9068.953,
+       "min": 8557.978,
+       "max": 9371.891,
+       "stdev": 233.822
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 26.24,
+       "mean": 25.395,
+       "min": 18.366,
+       "max": 27.425,
+       "stdev": 2.748
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.04,
+       "mean": 0.046,
+       "min": 0.032,
+       "max": 0.062,
+       "stdev": 0.012
+      }
+     }
+    },
+    "subs_prefetch_off": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 9145.573,
+       "mean": 9019.922,
+       "min": 7837.029,
+       "max": 9873.875,
+       "stdev": 550.204
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 5105.495,
+       "mean": 5061.139,
+       "min": 4303.088,
+       "max": 5723.387,
+       "stdev": 485.853
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 390.898,
+       "mean": 398.509,
+       "min": 328.762,
+       "max": 472.213,
+       "stdev": 44.366
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 5557.822,
+       "mean": 5459.769,
+       "min": 4631.979,
+       "max": 6114.382,
+       "stdev": 512.532
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 15256.199,
+       "mean": 15460.644,
+       "min": 14390.304,
+       "max": 16474.989,
+       "stdev": 738.85
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 0,
+       "mean": 0.0,
+       "min": 0,
+       "max": 0,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 20.195,
+       "mean": 13.965,
+       "min": 4.84,
+       "max": 21.396,
+       "stdev": 8.129
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 9050.535,
+       "mean": 8929.266,
+       "min": 7757.778,
+       "max": 9787.867,
+       "stdev": 547.475
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 7.988,
+       "mean": 8.296,
+       "min": 7.865,
+       "max": 9.974,
+       "stdev": 0.709
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.655,
+       "mean": 0.654,
+       "min": 0.595,
+       "max": 0.717,
+       "stdev": 0.035
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 16.596,
+       "mean": 16.797,
+       "min": 15.477,
+       "max": 18.427,
+       "stdev": 1.023
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 50.292,
+       "mean": 50.891,
+       "min": 43.853,
+       "max": 57.104,
+       "stdev": 4.0
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 9145.534,
+       "mean": 9019.87,
+       "min": 7836.981,
+       "max": 9873.83,
+       "stdev": 550.209
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 25.249,
+       "mean": 25.748,
+       "min": 23.977,
+       "max": 28.992,
+       "stdev": 1.685
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.045,
+       "mean": 0.053,
+       "min": 0.039,
+       "max": 0.094,
+       "stdev": 0.018
+      }
+     }
+    }
+   },
+   "comparisons": {
+    "subs_prefetch_on_vs_ukj": {
+     "load_ms": {
+      "mean_diff": 53.789,
+      "t": 0.376,
+      "df": 13.73,
+      "p_two_sided_approx": 0.7128,
+      "median_diff": 110.463
+     },
+     "prefill_ms": {
+      "mean_diff": -293.564,
+      "t": -0.979,
+      "df": 16.0,
+      "p_two_sided_approx": 0.3421,
+      "median_diff": -332.242
+     },
+     "decode_ms": {
+      "mean_diff": -15.97,
+      "t": -0.479,
+      "df": 15.44,
+      "p_two_sided_approx": 0.6386,
+      "median_diff": -15.645
+     },
+     "latency_ms": {
+      "mean_diff": -309.54,
+      "t": -0.954,
+      "df": 15.99,
+      "p_two_sided_approx": 0.3545,
+      "median_diff": -410.796
+     },
+     "profile_io_ms": {
+      "mean_diff": 2.517,
+      "t": 0.618,
+      "df": 15.93,
+      "p_two_sided_approx": 0.5451,
+      "median_diff": 0.875
+     },
+     "profile_hash_ms": {
+      "mean_diff": 38.443,
+      "t": 0.278,
+      "df": 13.82,
+      "p_two_sided_approx": 0.7849,
+      "median_diff": 100.162
+     },
+     "profile_parse_ms": {
+      "mean_diff": -8.745,
+      "t": -5.616,
+      "df": 8.74,
+      "p_two_sided_approx": 0.0004,
+      "median_diff": -11.008
+     },
+     "profile_validate_ms": {
+      "mean_diff": 0.583,
+      "t": 16.805,
+      "df": 10.46,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 0.592
+     },
+     "profile_embedded_ms": {
+      "mean_diff": 16.474,
+      "t": 28.505,
+      "df": 8.0,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 17.076
+     },
+     "profile_rest_ms": {
+      "mean_diff": 4.511,
+      "t": 0.798,
+      "df": 10.55,
+      "p_two_sided_approx": 0.4424,
+      "median_diff": 0.415
+     },
+     "profile_total_ms": {
+      "mean_diff": 53.783,
+      "t": 0.376,
+      "df": 13.73,
+      "p_two_sided_approx": 0.7128,
+      "median_diff": 110.436
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": 8.312,
+      "t": 4.653,
+      "df": 13.06,
+      "p_two_sided_approx": 0.0004,
+      "median_diff": 6.905
+     },
+     "derived_post_open_ms": {
+      "mean_diff": 0.005,
+      "t": 0.967,
+      "df": 16.0,
+      "p_two_sided_approx": 0.3479,
+      "median_diff": 0.003
+     }
+    },
+    "subs_prefetch_off_vs_ukj": {
+     "load_ms": {
+      "mean_diff": 4.712,
+      "t": 0.021,
+      "df": 13.79,
+      "p_two_sided_approx": 0.9832,
+      "median_diff": 84.597
+     },
+     "prefill_ms": {
+      "mean_diff": -147.037,
+      "t": -0.554,
+      "df": 15.01,
+      "p_two_sided_approx": 0.5881,
+      "median_diff": 136.253
+     },
+     "decode_ms": {
+      "mean_diff": -27.769,
+      "t": -0.936,
+      "df": 12.77,
+      "p_two_sided_approx": 0.3667,
+      "median_diff": -13.44
+     },
+     "latency_ms": {
+      "mean_diff": -174.809,
+      "t": -0.606,
+      "df": 14.69,
+      "p_two_sided_approx": 0.5538,
+      "median_diff": 116.301
+     },
+     "profile_io_ms": {
+      "mean_diff": 0.933,
+      "t": 0.232,
+      "df": 15.87,
+      "p_two_sided_approx": 0.8195,
+      "median_diff": 0.303
+     },
+     "profile_hash_ms": {
+      "mean_diff": -9.08,
+      "t": -0.042,
+      "df": 13.52,
+      "p_two_sided_approx": 0.9671,
+      "median_diff": 75.995
+     },
+     "profile_parse_ms": {
+      "mean_diff": -8.662,
+      "t": -5.623,
+      "df": 8.39,
+      "p_two_sided_approx": 0.0004,
+      "median_diff": -11.216
+     },
+     "profile_validate_ms": {
+      "mean_diff": 0.53,
+      "t": 30.682,
+      "df": 15.85,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 0.528
+     },
+     "profile_embedded_ms": {
+      "mean_diff": 16.797,
+      "t": 49.282,
+      "df": 8.0,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 16.596
+     },
+     "profile_rest_ms": {
+      "mean_diff": 4.183,
+      "t": 0.774,
+      "df": 9.03,
+      "p_two_sided_approx": 0.4589,
+      "median_diff": 2.563
+     },
+     "profile_total_ms": {
+      "mean_diff": 4.7,
+      "t": 0.021,
+      "df": 13.79,
+      "p_two_sided_approx": 0.9832,
+      "median_diff": 84.591
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": 8.665,
+      "t": 5.305,
+      "df": 10.11,
+      "p_two_sided_approx": 0.0003,
+      "median_diff": 5.914
+     },
+     "derived_post_open_ms": {
+      "mean_diff": 0.013,
+      "t": 1.756,
+      "df": 14.01,
+      "p_two_sided_approx": 0.1008,
+      "median_diff": 0.009
+     }
+    },
+    "subs_prefetch_on_vs_subs_prefetch_off": {
+     "load_ms": {
+      "mean_diff": 49.077,
+      "t": 0.246,
+      "df": 10.8,
+      "p_two_sided_approx": 0.8101,
+      "median_diff": 25.866
+     },
+     "prefill_ms": {
+      "mean_diff": -146.527,
+      "t": -0.547,
+      "df": 14.92,
+      "p_two_sided_approx": 0.5926,
+      "median_diff": -468.495
+     },
+     "decode_ms": {
+      "mean_diff": 11.8,
+      "t": 0.457,
+      "df": 14.3,
+      "p_two_sided_approx": 0.6548,
+      "median_diff": -2.205
+     },
+     "latency_ms": {
+      "mean_diff": -134.731,
+      "t": -0.475,
+      "df": 14.87,
+      "p_two_sided_approx": 0.6419,
+      "median_diff": -527.097
+     },
+     "profile_io_ms": {
+      "mean_diff": 1.584,
+      "t": 0.408,
+      "df": 15.99,
+      "p_two_sided_approx": 0.6889,
+      "median_diff": 0.572
+     },
+     "profile_hash_ms": {
+      "mean_diff": 47.523,
+      "t": 0.24,
+      "df": 10.68,
+      "p_two_sided_approx": 0.8145,
+      "median_diff": 24.167
+     },
+     "profile_parse_ms": {
+      "mean_diff": -0.082,
+      "t": -0.204,
+      "df": 14.55,
+      "p_two_sided_approx": 0.8414,
+      "median_diff": 0.208
+     },
+     "profile_validate_ms": {
+      "mean_diff": 0.053,
+      "t": 1.544,
+      "df": 10.04,
+      "p_two_sided_approx": 0.1535,
+      "median_diff": 0.064
+     },
+     "profile_embedded_ms": {
+      "mean_diff": -0.323,
+      "t": -0.481,
+      "df": 12.96,
+      "p_two_sided_approx": 0.6386,
+      "median_diff": 0.48
+     },
+     "profile_rest_ms": {
+      "mean_diff": 0.328,
+      "t": 0.131,
+      "df": 13.47,
+      "p_two_sided_approx": 0.8977,
+      "median_diff": -2.148
+     },
+     "profile_total_ms": {
+      "mean_diff": 49.084,
+      "t": 0.246,
+      "df": 10.8,
+      "p_two_sided_approx": 0.8101,
+      "median_diff": 25.845
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": -0.352,
+      "t": -0.328,
+      "df": 13.27,
+      "p_two_sided_approx": 0.7482,
+      "median_diff": 0.991
+     },
+     "derived_post_open_ms": {
+      "mean_diff": -0.007,
+      "t": -0.987,
+      "df": 14.07,
+      "p_two_sided_approx": 0.3401,
+      "median_diff": -0.006
+     }
+    }
+   },
+   "samples": [
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 0,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 16474.989,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9873.874819999999,
+     "prefill_ms": 5243.825788,
+     "decode_ms": 383.2962,
+     "latency_ms": 5627.275157,
+     "ttft_ms": 5243.964219,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 6.441,
+      "hash_ms": 9787.867,
+      "parse_ms": 7.93,
+      "validate_ms": 0.655,
+      "embedded_ms": 17.037,
+      "rest_ms": 53.899,
+      "total_ms": 9873.83
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.622,
+      "post_open_ms": 0.044819999999162974
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 0,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 15701.941,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9448.139925,
+     "prefill_ms": 4874.237606999999,
+     "decode_ms": 376.412499,
+     "latency_ms": 5250.7773609999995,
+     "ttft_ms": 4874.353757,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 22.585,
+      "hash_ms": 9324.145,
+      "parse_ms": 21.085,
+      "validate_ms": 0.182,
+      "embedded_ms": 0.0,
+      "rest_ms": 80.089,
+      "total_ms": 9448.085
+     },
+     "derived": {
+      "profile_parse_total_ms": 21.267,
+      "post_open_ms": 0.05492500000036671
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 0,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 15404.147,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9371.930617,
+     "prefill_ms": 4729.989504,
+     "decode_ms": 412.837511,
+     "latency_ms": 5142.94114,
+     "ttft_ms": 4730.093081999999,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.324,
+      "hash_ms": 9281.468,
+      "parse_ms": 8.196,
+      "validate_ms": 0.778,
+      "embedded_ms": 17.541,
+      "rest_ms": 59.584,
+      "total_ms": 9371.891
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.515,
+      "post_open_ms": 0.03961700000036217
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 1,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 16193.656,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9203.259466000001,
+     "prefill_ms": 5436.719671,
+     "decode_ms": 518.652581,
+     "latency_ms": 5955.517177,
+     "ttft_ms": 5436.84951,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 3.563,
+      "hash_ms": 9125.624,
+      "parse_ms": 20.335,
+      "validate_ms": 0.141,
+      "embedded_ms": 0.0,
+      "rest_ms": 53.542,
+      "total_ms": 9203.205
+     },
+     "derived": {
+      "profile_parse_total_ms": 20.476,
+      "post_open_ms": 0.054466000001411885
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 1,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 16100.067,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8558.039566,
+     "prefill_ms": 6238.318124,
+     "decode_ms": 549.5209140000001,
+     "latency_ms": 6787.918171,
+     "ttft_ms": 6238.385942,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.955,
+      "hash_ms": 8492.765,
+      "parse_ms": 5.877,
+      "validate_ms": 0.499,
+      "embedded_ms": 11.99,
+      "rest_ms": 41.893,
+      "total_ms": 8557.978
+     },
+     "derived": {
+      "profile_parse_total_ms": 18.366,
+      "post_open_ms": 0.06156600000031176
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 1,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 15611.24,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8908.298181,
+     "prefill_ms": 5333.258767,
+     "decode_ms": 388.371173,
+     "latency_ms": 5721.759987,
+     "ttft_ms": 5333.376941,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 5.292,
+      "hash_ms": 8827.657,
+      "parse_ms": 7.865,
+      "validate_ms": 0.65,
+      "embedded_ms": 16.482,
+      "rest_ms": 50.292,
+      "total_ms": 8908.238
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.997,
+      "post_open_ms": 0.060181000000739004
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 2,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 16147.499,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9053.102248,
+     "prefill_ms": 5723.386751999999,
+     "decode_ms": 390.898119,
+     "latency_ms": 6114.381673999999,
+     "ttft_ms": 5723.473148,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.84,
+      "hash_ms": 8963.075,
+      "parse_ms": 8.894,
+      "validate_ms": 0.717,
+      "embedded_ms": 18.427,
+      "rest_ms": 57.104,
+      "total_ms": 9053.057
+     },
+     "derived": {
+      "profile_parse_total_ms": 28.038,
+      "post_open_ms": 0.045247999998537125
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 2,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 16071.362,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 8589.726473,
+     "prefill_ms": 6407.881377,
+     "decode_ms": 503.2397629999999,
+     "latency_ms": 6911.230654,
+     "ttft_ms": 6407.978598,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 19.892,
+      "hash_ms": 8530.889,
+      "parse_ms": 9.757,
+      "validate_ms": 0.076,
+      "embedded_ms": 0.0,
+      "rest_ms": 29.084,
+      "total_ms": 8589.697
+     },
+     "derived": {
+      "profile_parse_total_ms": 9.833,
+      "post_open_ms": 0.029473000000507454
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 2,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 14706.832,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8900.079523,
+     "prefill_ms": 4563.922095999999,
+     "decode_ms": 388.6934,
+     "latency_ms": 4952.755252,
+     "ttft_ms": 4564.051445,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.333,
+      "hash_ms": 8789.749,
+      "parse_ms": 8.968,
+      "validate_ms": 0.801,
+      "embedded_ms": 17.656,
+      "rest_ms": 61.532,
+      "total_ms": 8900.04
+     },
+     "derived": {
+      "profile_parse_total_ms": 27.424999999999997,
+      "post_open_ms": 0.03952299999946263
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 3,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 15483.061,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9034.541846,
+     "prefill_ms": 4969.242541,
+     "decode_ms": 472.17569199999997,
+     "latency_ms": 5441.520412,
+     "ttft_ms": 4969.332987,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 3.398,
+      "hash_ms": 8958.927,
+      "parse_ms": 20.182,
+      "validate_ms": 0.17,
+      "embedded_ms": 0.0,
+      "rest_ms": 51.808,
+      "total_ms": 9034.485
+     },
+     "derived": {
+      "profile_parse_total_ms": 20.352,
+      "post_open_ms": 0.05684599999949569
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 3,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 14390.304,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 7837.028891,
+     "prefill_ms": 5105.495163,
+     "decode_ms": 452.204905,
+     "latency_ms": 5557.821874,
+     "ttft_ms": 5105.58533,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 5.094,
+      "hash_ms": 7757.778,
+      "parse_ms": 8.011,
+      "validate_ms": 0.642,
+      "embedded_ms": 16.321,
+      "rest_ms": 49.135,
+      "total_ms": 7836.981
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.974,
+      "post_open_ms": 0.04789100000016333
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 3,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 14814.202,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9038.584761999999,
+     "prefill_ms": 4446.215324,
+     "decode_ms": 359.15727499999997,
+     "latency_ms": 4805.511794,
+     "ttft_ms": 4446.343345,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.024,
+      "hash_ms": 8961.34,
+      "parse_ms": 8.119,
+      "validate_ms": 0.719,
+      "embedded_ms": 16.262,
+      "rest_ms": 48.087,
+      "total_ms": 9038.553
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.1,
+      "post_open_ms": 0.031761999998707324
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 4,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 14089.32,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 8290.525355,
+     "prefill_ms": 4886.457451,
+     "decode_ms": 360.725553,
+     "latency_ms": 5247.302713,
+     "ttft_ms": 4886.567104,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.128,
+      "hash_ms": 8241.092,
+      "parse_ms": 12.217,
+      "validate_ms": 0.101,
+      "embedded_ms": 0.0,
+      "rest_ms": 32.956,
+      "total_ms": 8290.494
+     },
+     "derived": {
+      "profile_parse_total_ms": 12.318000000000001,
+      "post_open_ms": 0.031354999999166466
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 4,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 15155.043,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9175.927927,
+     "prefill_ms": 4637.000522,
+     "decode_ms": 361.204829,
+     "latency_ms": 4998.331206999999,
+     "ttft_ms": 4637.114574,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.593,
+      "hash_ms": 9080.82,
+      "parse_ms": 8.177,
+      "validate_ms": 0.65,
+      "embedded_ms": 16.696,
+      "rest_ms": 47.943,
+      "total_ms": 9175.878
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.523000000000003,
+      "post_open_ms": 0.049927000000025146
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 4,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 15063.776,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8672.558832,
+     "prefill_ms": 4985.575994,
+     "decode_ms": 420.035443,
+     "latency_ms": 5405.718435,
+     "ttft_ms": 4985.671818,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.396,
+      "hash_ms": 8575.574,
+      "parse_ms": 7.988,
+      "validate_ms": 0.665,
+      "embedded_ms": 16.596,
+      "rest_ms": 50.246,
+      "total_ms": 8672.465
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.249000000000002,
+      "post_open_ms": 0.09383200000047509
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 5,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 16373.565,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9211.593532,
+     "prefill_ms": 5788.1069099999995,
+     "decode_ms": 383.27381199999996,
+     "latency_ms": 6171.495333,
+     "ttft_ms": 5788.209089000001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.177,
+      "hash_ms": 9110.487,
+      "parse_ms": 8.44,
+      "validate_ms": 0.656,
+      "embedded_ms": 17.144,
+      "rest_ms": 53.654,
+      "total_ms": 9211.558
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.24,
+      "post_open_ms": 0.03553199999987555
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 5,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 15604.415,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9050.32642,
+     "prefill_ms": 5178.377821,
+     "decode_ms": 404.337912,
+     "latency_ms": 5582.870153,
+     "ttft_ms": 5178.523162,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.218,
+      "hash_ms": 8962.779,
+      "parse_ms": 19.204,
+      "validate_ms": 0.131,
+      "embedded_ms": 0.0,
+      "rest_ms": 47.956,
+      "total_ms": 9050.288
+     },
+     "derived": {
+      "profile_parse_total_ms": 19.335,
+      "post_open_ms": 0.038419999998950516
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 5,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 15256.199,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9145.572791999999,
+     "prefill_ms": 4784.389903,
+     "decode_ms": 357.469856,
+     "latency_ms": 5141.990014,
+     "ttft_ms": 4784.50612,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.195,
+      "hash_ms": 9057.279,
+      "parse_ms": 7.875,
+      "validate_ms": 0.595,
+      "embedded_ms": 15.737,
+      "rest_ms": 43.853,
+      "total_ms": 9145.534
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.207,
+      "post_open_ms": 0.03879199999937555
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 6,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 14797.754,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9060.976098,
+     "prefill_ms": 4447.025589,
+     "decode_ms": 321.98143899999997,
+     "latency_ms": 4769.165848000001,
+     "ttft_ms": 4447.172955,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 19.938,
+      "hash_ms": 8974.54,
+      "parse_ms": 18.916,
+      "validate_ms": 0.125,
+      "embedded_ms": 0.0,
+      "rest_ms": 47.424,
+      "total_ms": 9060.943
+     },
+     "derived": {
+      "profile_parse_total_ms": 19.041,
+      "post_open_ms": 0.03309799999988172
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 6,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 14815.883,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9226.719318000001,
+     "prefill_ms": 4303.087751999999,
+     "decode_ms": 328.761553,
+     "latency_ms": 4631.978582000001,
+     "ttft_ms": 4303.206413,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.197,
+      "hash_ms": 9133.508,
+      "parse_ms": 7.88,
+      "validate_ms": 0.62,
+      "embedded_ms": 15.477,
+      "rest_ms": 47.997,
+      "total_ms": 9226.679
+     },
+     "derived": {
+      "profile_parse_total_ms": 23.977,
+      "post_open_ms": 0.04031800000120711
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 6,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 15261.395,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9171.738084999999,
+     "prefill_ms": 4753.701328,
+     "decode_ms": 357.959338,
+     "latency_ms": 5111.784215,
+     "ttft_ms": 4753.813912,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.525,
+      "hash_ms": 9074.702,
+      "parse_ms": 9.464,
+      "validate_ms": 0.792,
+      "embedded_ms": 17.076,
+      "rest_ms": 48.144,
+      "total_ms": 9171.704
+     },
+     "derived": {
+      "profile_parse_total_ms": 27.332,
+      "post_open_ms": 0.03408499999932246
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 7,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 15195.528,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9150.975317,
+     "prefill_ms": 4698.291225,
+     "decode_ms": 360.16118600000004,
+     "latency_ms": 5058.568837,
+     "ttft_ms": 4698.397105,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 19.93,
+      "hash_ms": 9063.195,
+      "parse_ms": 19.957,
+      "validate_ms": 0.127,
+      "embedded_ms": 0.0,
+      "rest_ms": 47.729,
+      "total_ms": 9150.939
+     },
+     "derived": {
+      "profile_parse_total_ms": 20.084,
+      "post_open_ms": 0.03631700000005367
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 7,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 14994.644,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9155.642345,
+     "prefill_ms": 4451.5715230000005,
+     "decode_ms": 393.33228199999996,
+     "latency_ms": 4845.044257,
+     "ttft_ms": 4451.7008000000005,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.883,
+      "hash_ms": 9050.535,
+      "parse_ms": 9.974,
+      "validate_ms": 0.667,
+      "embedded_ms": 18.351,
+      "rest_ms": 55.168,
+      "total_ms": 9155.579
+     },
+     "derived": {
+      "profile_parse_total_ms": 28.991999999999997,
+      "post_open_ms": 0.06334500000048138
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 7,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 15227.901,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9171.438746,
+     "prefill_ms": 4557.271119,
+     "decode_ms": 473.35659200000003,
+     "latency_ms": 5030.72465,
+     "ttft_ms": 4557.356674000001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.767,
+      "hash_ms": 9078.17,
+      "parse_ms": 8.181,
+      "validate_ms": 0.698,
+      "embedded_ms": 16.804,
+      "rest_ms": 46.757,
+      "total_ms": 9171.379
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.683,
+      "post_open_ms": 0.0597459999989951
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 8,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 14944.039,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9021.658142,
+     "prefill_ms": 4516.987432999999,
+     "decode_ms": 406.77494199999995,
+     "latency_ms": 4923.885226,
+     "ttft_ms": 4517.099878,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.239,
+      "hash_ms": 8921.604,
+      "parse_ms": 8.501,
+      "validate_ms": 0.773,
+      "embedded_ms": 17.101,
+      "rest_ms": 53.381,
+      "total_ms": 9021.599
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.375,
+      "post_open_ms": 0.05914200000006531
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 8,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 16391.258,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9306.503901,
+     "prefill_ms": 5619.660036,
+     "decode_ms": 472.212846,
+     "latency_ms": 6091.9536880000005,
+     "ttft_ms": 5619.728131000001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.345,
+      "hash_ms": 9210.122,
+      "parse_ms": 8.247,
+      "validate_ms": 0.679,
+      "embedded_ms": 16.746,
+      "rest_ms": 50.327,
+      "total_ms": 9306.464
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.671999999999997,
+      "post_open_ms": 0.039901000000099884
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 8,
+     "order_seed": 20261218,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 16369.576,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 9308.420891000002,
+     "prefill_ms": 5975.352962999999,
+     "decode_ms": 518.818263,
+     "latency_ms": 6494.251404,
+     "ttft_ms": 5975.422525,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 3.636,
+      "hash_ms": 9263.926,
+      "parse_ms": 10.973,
+      "validate_ms": 0.068,
+      "embedded_ms": 0.0,
+      "rest_ms": 29.79,
+      "total_ms": 9308.394
+     },
+     "derived": {
+      "profile_parse_total_ms": 11.041,
+      "post_open_ms": 0.026891000001342036
+     }
+    }
+   ]
+  },
+  "chat_cold_prefill": {
+   "command": "cabrita chat <target> --prompt hi --max-tokens 1 --ctx 64 --no-memory --json --no-stream --temperature 0",
+   "extra_args": [
+    [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0",
+     "--drop-page-cache"
+    ],
+    [
+     "chat",
+     "--prompt",
+     "hi",
+     "--max-tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--no-memory",
+     "--json",
+     "--no-stream",
+     "--temperature",
+     "0",
+     "--drop-page-cache"
+    ]
+   ],
+   "n_per_variant": 9,
+   "variants": {
+    "subs_prefetch_on": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 9570.883,
+       "mean": 9265.663,
+       "min": 8039.14,
+       "max": 9719.547,
+       "stdev": 637.297
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 5953.464,
+       "mean": 6180.395,
+       "min": 5864.635,
+       "max": 7181.509,
+       "stdev": 434.994
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 409.201,
+       "mean": 436.024,
+       "min": 391.347,
+       "max": 556.237,
+       "stdev": 58.426
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 6362.459,
+       "mean": 6616.541,
+       "min": 6259.699,
+       "max": 7665.66,
+       "stdev": 468.052
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 17568.411,
+       "mean": 17412.488,
+       "min": 16235.573,
+       "max": 18033.222,
+       "stdev": 524.511
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 928604160,
+       "mean": 928604160.0,
+       "min": 928604160,
+       "max": 928604160,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 21.481,
+       "mean": 14.611,
+       "min": 4.29,
+       "max": 25.066,
+       "stdev": 9.467
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 9475.754,
+       "mean": 9178.248,
+       "min": 7953.812,
+       "max": 9625.37,
+       "stdev": 632.853
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 7.954,
+       "mean": 8.099,
+       "min": 7.851,
+       "max": 8.738,
+       "stdev": 0.295
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.624,
+       "mean": 0.624,
+       "min": 0.578,
+       "max": 0.675,
+       "stdev": 0.033
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 16.073,
+       "mean": 16.284,
+       "min": 15.366,
+       "max": 17.888,
+       "stdev": 0.807
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 46.523,
+       "mean": 47.751,
+       "min": 45.075,
+       "max": 54.516,
+       "stdev": 3.061
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 9570.843,
+       "mean": 9265.616,
+       "min": 8039.098,
+       "max": 9719.503,
+       "stdev": 637.295
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 24.82,
+       "mean": 25.007,
+       "min": 23.82,
+       "max": 27.25,
+       "stdev": 1.095
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.044,
+       "mean": 0.046,
+       "min": 0.04,
+       "max": 0.067,
+       "stdev": 0.008
+      }
+     }
+    },
+    "subs_prefetch_off": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 9373.082,
+       "mean": 9370.933,
+       "min": 8935.894,
+       "max": 9807.765,
+       "stdev": 329.751
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 6227.936,
+       "mean": 6230.615,
+       "min": 5770.177,
+       "max": 6569.03,
+       "stdev": 246.35
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 414.459,
+       "mean": 418.991,
+       "min": 332.05,
+       "max": 528.395,
+       "stdev": 68.66
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 6662.387,
+       "mean": 6649.736,
+       "min": 6172.031,
+       "max": 7069.322,
+       "stdev": 273.071
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 17676.669,
+       "mean": 17549.448,
+       "min": 16999.12,
+       "max": 18153.036,
+       "stdev": 394.577
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 0,
+       "mean": 0.0,
+       "min": 0,
+       "max": 0,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 21.486,
+       "mean": 19.828,
+       "min": 6.363,
+       "max": 22.649,
+       "stdev": 5.103
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 9279.503,
+       "mean": 9279.41,
+       "min": 8845.984,
+       "max": 9711.082,
+       "stdev": 323.782
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 7.92,
+       "mean": 7.737,
+       "min": 4.924,
+       "max": 8.708,
+       "stdev": 1.096
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.611,
+       "mean": 0.613,
+       "min": 0.449,
+       "max": 0.701,
+       "stdev": 0.076
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 16.112,
+       "mean": 15.894,
+       "min": 10.169,
+       "max": 18.124,
+       "stdev": 2.32
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 47.344,
+       "mean": 47.41,
+       "min": 34.732,
+       "max": 59.882,
+       "stdev": 6.469
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 9373.05,
+       "mean": 9370.891,
+       "min": 8935.854,
+       "max": 9807.729,
+       "stdev": 329.753
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 24.639,
+       "mean": 24.244,
+       "min": 15.542,
+       "max": 27.487,
+       "stdev": 3.47
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.039,
+       "mean": 0.042,
+       "min": 0.032,
+       "max": 0.062,
+       "stdev": 0.01
+      }
+     }
+    }
+   },
+   "comparisons": {
+    "subs_prefetch_on_vs_subs_prefetch_off": {
+     "load_ms": {
+      "mean_diff": -105.271,
+      "t": -0.44,
+      "df": 12.0,
+      "p_two_sided_approx": 0.6677,
+      "median_diff": 197.801
+     },
+     "prefill_ms": {
+      "mean_diff": -50.22,
+      "t": -0.301,
+      "df": 12.65,
+      "p_two_sided_approx": 0.768,
+      "median_diff": -274.472
+     },
+     "decode_ms": {
+      "mean_diff": 17.034,
+      "t": 0.567,
+      "df": 15.6,
+      "p_two_sided_approx": 0.5789,
+      "median_diff": -5.258
+     },
+     "latency_ms": {
+      "mean_diff": -33.195,
+      "t": -0.184,
+      "df": 12.88,
+      "p_two_sided_approx": 0.8571,
+      "median_diff": -299.929
+     },
+     "profile_io_ms": {
+      "mean_diff": -5.217,
+      "t": -1.455,
+      "df": 12.29,
+      "p_two_sided_approx": 0.1707,
+      "median_diff": -0.005
+     },
+     "profile_hash_ms": {
+      "mean_diff": -101.161,
+      "t": -0.427,
+      "df": 11.92,
+      "p_two_sided_approx": 0.677,
+      "median_diff": 196.251
+     },
+     "profile_parse_ms": {
+      "mean_diff": 0.362,
+      "t": 0.958,
+      "df": 9.16,
+      "p_two_sided_approx": 0.3625,
+      "median_diff": 0.034
+     },
+     "profile_validate_ms": {
+      "mean_diff": 0.011,
+      "t": 0.382,
+      "df": 10.87,
+      "p_two_sided_approx": 0.71,
+      "median_diff": 0.013
+     },
+     "profile_embedded_ms": {
+      "mean_diff": 0.39,
+      "t": 0.476,
+      "df": 9.91,
+      "p_two_sided_approx": 0.6442,
+      "median_diff": -0.039
+     },
+     "profile_rest_ms": {
+      "mean_diff": 0.341,
+      "t": 0.143,
+      "df": 11.41,
+      "p_two_sided_approx": 0.8889,
+      "median_diff": -0.821
+     },
+     "profile_total_ms": {
+      "mean_diff": -105.275,
+      "t": -0.44,
+      "df": 12.0,
+      "p_two_sided_approx": 0.6677,
+      "median_diff": 197.793
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": 0.763,
+      "t": 0.629,
+      "df": 9.58,
+      "p_two_sided_approx": 0.544,
+      "median_diff": 0.181
+     },
+     "derived_post_open_ms": {
+      "mean_diff": 0.004,
+      "t": 1.056,
+      "df": 15.59,
+      "p_two_sided_approx": 0.3071,
+      "median_diff": 0.005
+     }
+    }
+   },
+   "samples": [
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 0,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 16961.117,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8039.139713999999,
+     "prefill_ms": 7181.509069,
+     "decode_ms": 484.03469,
+     "latency_ms": 7665.659975,
+     "ttft_ms": 7181.612155,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.914,
+      "hash_ms": 7953.812,
+      "parse_ms": 8.196,
+      "validate_ms": 0.663,
+      "embedded_ms": 16.996,
+      "rest_ms": 54.516,
+      "total_ms": 8039.098
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.854999999999997,
+      "post_open_ms": 0.04171399999904679
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 0,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 16999.12,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8938.932079,
+     "prefill_ms": 6563.261951,
+     "decode_ms": 505.91559900000004,
+     "latency_ms": 7069.321703,
+     "ttft_ms": 6563.3838940000005,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 6.363,
+      "hash_ms": 8882.233,
+      "parse_ms": 4.924,
+      "validate_ms": 0.449,
+      "embedded_ms": 10.169,
+      "rest_ms": 34.732,
+      "total_ms": 8938.87
+     },
+     "derived": {
+      "profile_parse_total_ms": 15.542000000000002,
+      "post_open_ms": 0.06207899999935762
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 1,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 18033.222,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9628.703449,
+     "prefill_ms": 6594.2774039999995,
+     "decode_ms": 484.90079000000003,
+     "latency_ms": 7079.299787,
+     "ttft_ms": 6594.386147,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.721,
+      "hash_ms": 9545.842,
+      "parse_ms": 8.738,
+      "validate_ms": 0.624,
+      "embedded_ms": 17.888,
+      "rest_ms": 50.848,
+      "total_ms": 9628.662
+     },
+     "derived": {
+      "profile_parse_total_ms": 27.25,
+      "post_open_ms": 0.041449000000284286
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 1,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17695.841,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9313.194834000002,
+     "prefill_ms": 6259.174298999999,
+     "decode_ms": 528.394511,
+     "latency_ms": 6787.703323,
+     "ttft_ms": 6259.297777999999,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.512,
+      "hash_ms": 9205.276,
+      "parse_ms": 8.708,
+      "validate_ms": 0.655,
+      "embedded_ms": 18.124,
+      "rest_ms": 59.882,
+      "total_ms": 9313.156
+     },
+     "derived": {
+      "profile_parse_total_ms": 27.487,
+      "post_open_ms": 0.038834000000861124
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 2,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17336.116,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9068.007732,
+     "prefill_ms": 6227.936381,
+     "decode_ms": 434.301687,
+     "latency_ms": 6662.387457999999,
+     "ttft_ms": 6228.073479,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.486,
+      "hash_ms": 8969.375,
+      "parse_ms": 8.172,
+      "validate_ms": 0.7,
+      "embedded_ms": 17.468,
+      "rest_ms": 50.771,
+      "total_ms": 9067.972
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.34,
+      "post_open_ms": 0.035732000000280095
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 2,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 17706.719,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9596.122946,
+     "prefill_ms": 6122.482024,
+     "decode_ms": 397.096191,
+     "latency_ms": 6519.723345,
+     "ttft_ms": 6122.612696,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.889,
+      "hash_ms": 9504.159,
+      "parse_ms": 7.954,
+      "validate_ms": 0.627,
+      "embedded_ms": 15.636,
+      "rest_ms": 45.792,
+      "total_ms": 9596.056
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.217,
+      "post_open_ms": 0.06694599999900674
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 3,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17676.669,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9612.401189,
+     "prefill_ms": 6034.392853,
+     "decode_ms": 414.458672,
+     "latency_ms": 6448.935264,
+     "ttft_ms": 6034.466186000001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 22.053,
+      "hash_ms": 9518.614,
+      "parse_ms": 7.845,
+      "validate_ms": 0.604,
+      "embedded_ms": 16.64,
+      "rest_ms": 46.607,
+      "total_ms": 9612.363
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.089,
+      "post_open_ms": 0.03818900000078429
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 3,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 17615.494,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9719.547469000001,
+     "prefill_ms": 5948.598154,
+     "decode_ms": 391.347012,
+     "latency_ms": 6340.054466,
+     "ttft_ms": 5948.696001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 22.539,
+      "hash_ms": 9625.37,
+      "parse_ms": 7.937,
+      "validate_ms": 0.675,
+      "embedded_ms": 16.46,
+      "rest_ms": 46.523,
+      "total_ms": 9719.503
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.072000000000003,
+      "post_open_ms": 0.044469000000390224
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 4,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17018.859,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8935.89444,
+     "prefill_ms": 6185.660075999999,
+     "decode_ms": 332.050407,
+     "latency_ms": 6517.82593,
+     "ttft_ms": 6185.758761,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.67,
+      "hash_ms": 8845.984,
+      "parse_ms": 7.862,
+      "validate_ms": 0.611,
+      "embedded_ms": 15.49,
+      "rest_ms": 45.237,
+      "total_ms": 8935.854
+     },
+     "derived": {
+      "profile_parse_total_ms": 23.963,
+      "post_open_ms": 0.040440000000671716
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 4,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 17672.7,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9405.604143,
+     "prefill_ms": 6095.366295,
+     "decode_ms": 556.237003,
+     "latency_ms": 6651.7320150000005,
+     "ttft_ms": 6095.479717,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.845,
+      "hash_ms": 9329.946,
+      "parse_ms": 7.885,
+      "validate_ms": 0.578,
+      "embedded_ms": 15.962,
+      "rest_ms": 46.343,
+      "total_ms": 9405.557
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.424999999999997,
+      "post_open_ms": 0.04714299999977811
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 5,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 17494.76,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9498.134318,
+     "prefill_ms": 5953.145755,
+     "decode_ms": 409.200958,
+     "latency_ms": 6362.458668,
+     "ttft_ms": 5953.245348,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.752,
+      "hash_ms": 9407.282,
+      "parse_ms": 7.863,
+      "validate_ms": 0.584,
+      "embedded_ms": 15.534,
+      "rest_ms": 45.075,
+      "total_ms": 9498.09
+     },
+     "derived": {
+      "profile_parse_total_ms": 23.981,
+      "post_open_ms": 0.04431800000020303
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 5,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17950.472,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9807.765311000001,
+     "prefill_ms": 6173.928113999999,
+     "decode_ms": 332.516301,
+     "latency_ms": 6506.588357,
+     "ttft_ms": 6174.057739,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 22.649,
+      "hash_ms": 9711.082,
+      "parse_ms": 8.395,
+      "validate_ms": 0.701,
+      "embedded_ms": 17.291,
+      "rest_ms": 47.61,
+      "total_ms": 9807.729
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.387,
+      "post_open_ms": 0.03631100000166043
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 6,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 17424.395,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9570.882925,
+     "prefill_ms": 5864.6350250000005,
+     "decode_ms": 394.983272,
+     "latency_ms": 6259.698893999999,
+     "ttft_ms": 5864.704517,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.481,
+      "hash_ms": 9475.754,
+      "parse_ms": 8.364,
+      "validate_ms": 0.618,
+      "embedded_ms": 16.638,
+      "rest_ms": 47.988,
+      "total_ms": 9570.843
+     },
+     "derived": {
+      "profile_parse_total_ms": 25.620000000000005,
+      "post_open_ms": 0.039924999999129795
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 6,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 18153.036,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9648.141247,
+     "prefill_ms": 6569.030281,
+     "decode_ms": 375.688172,
+     "latency_ms": 6944.848637,
+     "ttft_ms": 6569.1457279999995,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 22.091,
+      "hash_ms": 9555.502,
+      "parse_ms": 7.92,
+      "validate_ms": 0.584,
+      "embedded_ms": 15.656,
+      "rest_ms": 46.334,
+      "total_ms": 9648.088
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.16,
+      "post_open_ms": 0.053246999999828404
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 7,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17719.866,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9373.081644,
+     "prefill_ms": 6291.974464,
+     "decode_ms": 445.879144,
+     "latency_ms": 6737.985048,
+     "ttft_ms": 6292.092983,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.733,
+      "hash_ms": 9279.503,
+      "parse_ms": 7.965,
+      "validate_ms": 0.58,
+      "embedded_ms": 16.094,
+      "rest_ms": 48.175,
+      "total_ms": 9373.05
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.639000000000003,
+      "post_open_ms": 0.03164400000059686
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 7,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 16235.573,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 8276.513995,
+     "prefill_ms": 5953.464407,
+     "decode_ms": 396.324246,
+     "latency_ms": 6349.904379,
+     "ttft_ms": 5953.56868,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.29,
+      "hash_ms": 8201.746,
+      "parse_ms": 8.106,
+      "validate_ms": 0.641,
+      "embedded_ms": 16.073,
+      "rest_ms": 45.615,
+      "total_ms": 8276.471
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.82,
+      "post_open_ms": 0.04299499999979162
+     }
+    },
+    {
+     "variant": "subs_prefetch_on",
+     "rep": 8,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "1",
+      "CABRITA_PREFETCH_MB": "64"
+     },
+     "wall_ms": 17568.411,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9656.313701000001,
+     "prefill_ms": 5910.0761760000005,
+     "decode_ms": 410.09297,
+     "latency_ms": 6320.3388589999995,
+     "ttft_ms": 5910.233527,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 928604160,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 25.066,
+      "hash_ms": 9560.322,
+      "parse_ms": 7.851,
+      "validate_ms": 0.603,
+      "embedded_ms": 15.366,
+      "rest_ms": 47.058,
+      "total_ms": 9656.266
+     },
+     "derived": {
+      "profile_parse_total_ms": 23.82,
+      "post_open_ms": 0.047701000001325156
+     }
+    },
+    {
+     "variant": "subs_prefetch_off",
+     "rep": 8,
+     "order_seed": 20261219,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "chat",
+      "--prompt",
+      "hi",
+      "--max-tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--no-memory",
+      "--json",
+      "--no-stream",
+      "--temperature",
+      "0",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 17395.055,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 9640.979258,
+     "prefill_ms": 5770.177289,
+     "decode_ms": 401.711089,
+     "latency_ms": 6172.031272,
+     "ttft_ms": 5770.3107549999995,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.891,
+      "hash_ms": 9547.117,
+      "parse_ms": 7.841,
+      "validate_ms": 0.634,
+      "embedded_ms": 16.112,
+      "rest_ms": 47.344,
+      "total_ms": 9640.939
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.586999999999996,
+      "post_open_ms": 0.04025799999908486
+     }
+    }
+   ]
+  },
+  "bench_no_hash": {
+   "command": "cabrita bench <target> --prompt hi --tokens 1 --ctx 64 --json --drop-page-cache",
+   "extra_args": [
+    [
+     "bench",
+     "--prompt",
+     "hi",
+     "--tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--json",
+     "--drop-page-cache"
+    ],
+    [
+     "bench",
+     "--prompt",
+     "hi",
+     "--tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--json",
+     "--drop-page-cache"
+    ],
+    [
+     "bench",
+     "--prompt",
+     "hi",
+     "--tokens",
+     "1",
+     "--ctx",
+     "64",
+     "--json",
+     "--drop-page-cache"
+    ]
+   ],
+   "n_per_variant": 9,
+   "variants": {
+    "ukj": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 60.023,
+       "mean": 64.787,
+       "min": 49.917,
+       "max": 93.46,
+       "stdev": 14.549
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 5962.724,
+       "mean": 5937.469,
+       "min": 5389.024,
+       "max": 6335.741,
+       "stdev": 321.02
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 390.806,
+       "mean": 406.275,
+       "min": 349.622,
+       "max": 575.212,
+       "stdev": 71.232
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 6410.56,
+       "mean": 6343.876,
+       "min": 5745.699,
+       "max": 6769.785,
+       "stdev": 330.584
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 6591.044,
+       "mean": 6500.712,
+       "min": 5882.296,
+       "max": 6911.105,
+       "stdev": 338.956
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 0,
+       "mean": 0.0,
+       "min": 0,
+       "max": 0,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 20.459,
+       "mean": 15.172,
+       "min": 3.283,
+       "max": 23.509,
+       "stdev": 8.813
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 0.0,
+       "mean": 0.0,
+       "min": 0.0,
+       "max": 0.0,
+       "stdev": 0.0
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 13.185,
+       "mean": 13.429,
+       "min": 9.533,
+       "max": 19.963,
+       "stdev": 3.312
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.104,
+       "mean": 0.11,
+       "min": 0.076,
+       "max": 0.157,
+       "stdev": 0.026
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 0.0,
+       "mean": 0.0,
+       "min": 0.0,
+       "max": 0.0,
+       "stdev": 0.0
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 34.724,
+       "mean": 36.034,
+       "min": 26.425,
+       "max": 49.784,
+       "stdev": 7.367
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 59.982,
+       "mean": 64.745,
+       "min": 49.878,
+       "max": 93.412,
+       "stdev": 14.545
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 13.289,
+       "mean": 13.539,
+       "min": 9.609,
+       "max": 20.12,
+       "stdev": 3.338
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.041,
+       "mean": 0.042,
+       "min": 0.036,
+       "max": 0.048,
+       "stdev": 0.005
+      }
+     }
+    },
+    "subs_new": {
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 65.872,
+       "mean": 67.601,
+       "min": 41.084,
+       "max": 99.187,
+       "stdev": 22.76
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 5917.51,
+       "mean": 5981.664,
+       "min": 5675.028,
+       "max": 6524.066,
+       "stdev": 278.157
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 421.808,
+       "mean": 426.819,
+       "min": 338.668,
+       "max": 530.92,
+       "stdev": 68.897
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 6358.902,
+       "mean": 6408.608,
+       "min": 6062.328,
+       "max": 7055.12,
+       "stdev": 310.724
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 6574.492,
+       "mean": 6576.882,
+       "min": 6211.263,
+       "max": 7204.332,
+       "stdev": 313.752
+      },
+      "prefetch_advised_bytes": {
+       "n": 9,
+       "median": 0,
+       "mean": 0.0,
+       "min": 0,
+       "max": 0,
+       "stdev": 0.0
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 21.561,
+       "mean": 16.485,
+       "min": 4.17,
+       "max": 25.257,
+       "stdev": 9.141
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 0.0,
+       "mean": 0.0,
+       "min": 0.0,
+       "max": 0.0,
+       "stdev": 0.0
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 4.595,
+       "mean": 5.699,
+       "min": 3.842,
+       "max": 9.405,
+       "stdev": 2.137
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.416,
+       "mean": 0.454,
+       "min": 0.295,
+       "max": 0.79,
+       "stdev": 0.167
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 9.195,
+       "mean": 11.141,
+       "min": 7.612,
+       "max": 16.684,
+       "stdev": 3.727
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 30.74,
+       "mean": 33.777,
+       "min": 23.791,
+       "max": 46.98,
+       "stdev": 9.867
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 65.826,
+       "mean": 67.555,
+       "min": 41.049,
+       "max": 99.116,
+       "stdev": 22.749
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 14.206,
+       "mean": 17.293,
+       "min": 11.758,
+       "max": 26.879,
+       "stdev": 6.014
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.041,
+       "mean": 0.046,
+       "min": 0.035,
+       "max": 0.071,
+       "stdev": 0.013
+      }
+     }
+    },
+    "subs_baseline_old": {
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "metrics": {
+      "load_ms": {
+       "n": 9,
+       "median": 87.363,
+       "mean": 87.271,
+       "min": 57.637,
+       "max": 112.778,
+       "stdev": 17.949
+      },
+      "prefill_ms": {
+       "n": 9,
+       "median": 6177.526,
+       "mean": 6133.172,
+       "min": 5585.132,
+       "max": 6734.239,
+       "stdev": 414.956
+      },
+      "decode_ms": {
+       "n": 9,
+       "median": 430.862,
+       "mean": 411.234,
+       "min": 352.482,
+       "max": 449.965,
+       "stdev": 36.707
+      },
+      "latency_ms": {
+       "n": 9,
+       "median": 6548.727,
+       "mean": 6544.53,
+       "min": 5985.914,
+       "max": 7171.835,
+       "stdev": 428.03
+      },
+      "wall_ms": {
+       "n": 9,
+       "median": 6751.145,
+       "mean": 6726.181,
+       "min": 6153.564,
+       "max": 7336.59,
+       "stdev": 431.852
+      },
+      "profile_io_ms": {
+       "n": 9,
+       "median": 20.823,
+       "mean": 17.956,
+       "min": 4.448,
+       "max": 24.403,
+       "stdev": 7.502
+      },
+      "profile_hash_ms": {
+       "n": 9,
+       "median": 0.0,
+       "mean": 0.0,
+       "min": 0.0,
+       "max": 0.0,
+       "stdev": 0.0
+      },
+      "profile_parse_ms": {
+       "n": 9,
+       "median": 15.235,
+       "mean": 16.336,
+       "min": 12.543,
+       "max": 22.382,
+       "stdev": 3.855
+      },
+      "profile_validate_ms": {
+       "n": 9,
+       "median": 0.529,
+       "mean": 0.581,
+       "min": 0.358,
+       "max": 1.183,
+       "stdev": 0.237
+      },
+      "profile_embedded_ms": {
+       "n": 9,
+       "median": 16.779,
+       "mean": 17.442,
+       "min": 12.543,
+       "max": 23.954,
+       "stdev": 3.592
+      },
+      "profile_rest_ms": {
+       "n": 9,
+       "median": 34.265,
+       "mean": 34.781,
+       "min": 25.803,
+       "max": 41.494,
+       "stdev": 5.051
+      },
+      "profile_total_ms": {
+       "n": 9,
+       "median": 87.313,
+       "mean": 87.096,
+       "min": 57.588,
+       "max": 112.726,
+       "stdev": 18.133
+      },
+      "derived_profile_parse_total_ms": {
+       "n": 9,
+       "median": 32.637,
+       "mean": 34.358,
+       "min": 26.269,
+       "max": 46.926,
+       "stdev": 7.299
+      },
+      "derived_post_open_ms": {
+       "n": 9,
+       "median": 0.047,
+       "mean": 0.175,
+       "min": 0.039,
+       "max": 1.209,
+       "stdev": 0.388
+      }
+     }
+    }
+   },
+   "comparisons": {
+    "subs_new_vs_subs_baseline_old": {
+     "load_ms": {
+      "mean_diff": -19.67,
+      "t": -2.036,
+      "df": 15.18,
+      "p_two_sided_approx": 0.0596,
+      "median_diff": -21.491
+     },
+     "prefill_ms": {
+      "mean_diff": -151.508,
+      "t": -0.91,
+      "df": 13.98,
+      "p_two_sided_approx": 0.3783,
+      "median_diff": -260.016
+     },
+     "decode_ms": {
+      "mean_diff": 15.585,
+      "t": 0.599,
+      "df": 12.2,
+      "p_two_sided_approx": 0.5602,
+      "median_diff": -9.055
+     },
+     "latency_ms": {
+      "mean_diff": -135.921,
+      "t": -0.771,
+      "df": 14.6,
+      "p_two_sided_approx": 0.453,
+      "median_diff": -189.825
+     },
+     "profile_io_ms": {
+      "mean_diff": -1.471,
+      "t": -0.373,
+      "df": 15.41,
+      "p_two_sided_approx": 0.714,
+      "median_diff": 0.738
+     },
+     "profile_hash_ms": {
+      "mean_diff": 0.0,
+      "t": null,
+      "df": null,
+      "p_two_sided_approx": null
+     },
+     "profile_parse_ms": {
+      "mean_diff": -10.637,
+      "t": -7.239,
+      "df": 12.49,
+      "p_two_sided_approx": 0.0,
+      "median_diff": -10.64
+     },
+     "profile_validate_ms": {
+      "mean_diff": -0.128,
+      "t": -1.32,
+      "df": 14.38,
+      "p_two_sided_approx": 0.2073,
+      "median_diff": -0.113
+     },
+     "profile_embedded_ms": {
+      "mean_diff": -6.301,
+      "t": -3.652,
+      "df": 15.98,
+      "p_two_sided_approx": 0.0022,
+      "median_diff": -7.584
+     },
+     "profile_rest_ms": {
+      "mean_diff": -1.004,
+      "t": -0.272,
+      "df": 11.92,
+      "p_two_sided_approx": 0.7905,
+      "median_diff": -3.525
+     },
+     "profile_total_ms": {
+      "mean_diff": -19.541,
+      "t": -2.015,
+      "df": 15.24,
+      "p_two_sided_approx": 0.0619,
+      "median_diff": -21.487
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": -17.065,
+      "t": -5.413,
+      "df": 15.44,
+      "p_two_sided_approx": 0.0001,
+      "median_diff": -18.431
+     },
+     "derived_post_open_ms": {
+      "mean_diff": -0.129,
+      "t": -0.993,
+      "df": 8.02,
+      "p_two_sided_approx": 0.3495,
+      "median_diff": -0.006
+     }
+    },
+    "subs_new_vs_ukj": {
+     "load_ms": {
+      "mean_diff": 2.815,
+      "t": 0.313,
+      "df": 13.6,
+      "p_two_sided_approx": 0.7593,
+      "median_diff": 5.849
+     },
+     "prefill_ms": {
+      "mean_diff": 44.195,
+      "t": 0.312,
+      "df": 15.68,
+      "p_two_sided_approx": 0.759,
+      "median_diff": -45.215
+     },
+     "decode_ms": {
+      "mean_diff": 20.544,
+      "t": 0.622,
+      "df": 15.98,
+      "p_two_sided_approx": 0.5428,
+      "median_diff": 31.002
+     },
+     "latency_ms": {
+      "mean_diff": 64.733,
+      "t": 0.428,
+      "df": 15.94,
+      "p_two_sided_approx": 0.6743,
+      "median_diff": -51.658
+     },
+     "profile_io_ms": {
+      "mean_diff": 1.313,
+      "t": 0.31,
+      "df": 15.98,
+      "p_two_sided_approx": 0.7605,
+      "median_diff": 1.102
+     },
+     "profile_hash_ms": {
+      "mean_diff": 0.0,
+      "t": null,
+      "df": null,
+      "p_two_sided_approx": null
+     },
+     "profile_parse_ms": {
+      "mean_diff": -7.73,
+      "t": -5.883,
+      "df": 13.68,
+      "p_two_sided_approx": 0.0,
+      "median_diff": -8.59
+     },
+     "profile_validate_ms": {
+      "mean_diff": 0.343,
+      "t": 6.083,
+      "df": 8.39,
+      "p_two_sided_approx": 0.0002,
+      "median_diff": 0.312
+     },
+     "profile_embedded_ms": {
+      "mean_diff": 11.141,
+      "t": 8.968,
+      "df": 8.0,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 9.195
+     },
+     "profile_rest_ms": {
+      "mean_diff": -2.256,
+      "t": -0.55,
+      "df": 14.81,
+      "p_two_sided_approx": 0.5907,
+      "median_diff": -3.984
+     },
+     "profile_total_ms": {
+      "mean_diff": 2.81,
+      "t": 0.312,
+      "df": 13.6,
+      "p_two_sided_approx": 0.7596,
+      "median_diff": 5.844
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": 3.754,
+      "t": 1.637,
+      "df": 12.5,
+      "p_two_sided_approx": 0.1265,
+      "median_diff": 0.917
+     },
+     "derived_post_open_ms": {
+      "mean_diff": 0.005,
+      "t": 1.014,
+      "df": 9.95,
+      "p_two_sided_approx": 0.3344,
+      "median_diff": -0.0
+     }
+    },
+    "subs_baseline_old_vs_ukj": {
+     "load_ms": {
+      "mean_diff": 22.484,
+      "t": 2.919,
+      "df": 15.34,
+      "p_two_sided_approx": 0.0104,
+      "median_diff": 27.34
+     },
+     "prefill_ms": {
+      "mean_diff": 195.703,
+      "t": 1.119,
+      "df": 15.05,
+      "p_two_sided_approx": 0.2806,
+      "median_diff": 214.801
+     },
+     "decode_ms": {
+      "mean_diff": 4.959,
+      "t": 0.186,
+      "df": 11.97,
+      "p_two_sided_approx": 0.8558,
+      "median_diff": 40.057
+     },
+     "latency_ms": {
+      "mean_diff": 200.654,
+      "t": 1.113,
+      "df": 15.04,
+      "p_two_sided_approx": 0.2832,
+      "median_diff": 138.167
+     },
+     "profile_io_ms": {
+      "mean_diff": 2.784,
+      "t": 0.722,
+      "df": 15.6,
+      "p_two_sided_approx": 0.4812,
+      "median_diff": 0.364
+     },
+     "profile_hash_ms": {
+      "mean_diff": 0.0,
+      "t": null,
+      "df": null,
+      "p_two_sided_approx": null
+     },
+     "profile_parse_ms": {
+      "mean_diff": 2.907,
+      "t": 1.716,
+      "df": 15.64,
+      "p_two_sided_approx": 0.1059,
+      "median_diff": 2.05
+     },
+     "profile_validate_ms": {
+      "mean_diff": 0.471,
+      "t": 5.923,
+      "df": 8.19,
+      "p_two_sided_approx": 0.0003,
+      "median_diff": 0.425
+     },
+     "profile_embedded_ms": {
+      "mean_diff": 17.442,
+      "t": 14.565,
+      "df": 8.0,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 16.779
+     },
+     "profile_rest_ms": {
+      "mean_diff": -1.252,
+      "t": -0.421,
+      "df": 14.16,
+      "p_two_sided_approx": 0.6804,
+      "median_diff": -0.459
+     },
+     "profile_total_ms": {
+      "mean_diff": 22.351,
+      "t": 2.885,
+      "df": 15.28,
+      "p_two_sided_approx": 0.0112,
+      "median_diff": 27.331
+     },
+     "derived_parse_total_ms": {
+      "mean_diff": 20.819,
+      "t": 7.782,
+      "df": 11.21,
+      "p_two_sided_approx": 0.0,
+      "median_diff": 19.348
+     },
+     "derived_post_open_ms": {
+      "mean_diff": 0.133,
+      "t": 1.03,
+      "df": 8.0,
+      "p_two_sided_approx": 0.3333,
+      "median_diff": 0.006
+     }
+    }
+   },
+   "samples": [
+    {
+     "variant": "subs_new",
+     "rep": 0,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6841.748,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 91.516045,
+     "prefill_ms": 6198.633647000001,
+     "decode_ms": 470.539967,
+     "latency_ms": 6669.279144,
+     "ttft_ms": 6198.721297,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 22.481,
+      "hash_ms": 0.0,
+      "parse_ms": 7.925,
+      "validate_ms": 0.569,
+      "embedded_ms": 15.369,
+      "rest_ms": 45.11,
+      "total_ms": 91.454
+     },
+     "derived": {
+      "profile_parse_total_ms": 23.863,
+      "post_open_ms": 0.062045000000011896
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 0,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6118.084,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 50.771882,
+     "prefill_ms": 5641.692799,
+     "decode_ms": 349.62188100000003,
+     "latency_ms": 5991.446259,
+     "ttft_ms": 5641.813413000001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 3.283,
+      "hash_ms": 0.0,
+      "parse_ms": 11.83,
+      "validate_ms": 0.091,
+      "embedded_ms": 0.0,
+      "rest_ms": 35.53,
+      "total_ms": 50.735
+     },
+     "derived": {
+      "profile_parse_total_ms": 11.921,
+      "post_open_ms": 0.03688199999999853
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 0,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 7336.59,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 64.932009,
+     "prefill_ms": 6734.239256000001,
+     "decode_ms": 437.46544,
+     "latency_ms": 7171.835368,
+     "ttft_ms": 6734.359032,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 5.323,
+      "hash_ms": 0.0,
+      "parse_ms": 12.543,
+      "validate_ms": 1.183,
+      "embedded_ms": 12.543,
+      "rest_ms": 32.131,
+      "total_ms": 63.723
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.269,
+      "post_open_ms": 1.2090089999999947
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 1,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6302.18,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 41.083574,
+     "prefill_ms": 5675.027939,
+     "decode_ms": 509.83851599999997,
+     "latency_ms": 6185.013539,
+     "ttft_ms": 5675.163987999999,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 4.17,
+      "hash_ms": 0.0,
+      "parse_ms": 3.992,
+      "validate_ms": 0.295,
+      "embedded_ms": 7.934,
+      "rest_ms": 24.659,
+      "total_ms": 41.049
+     },
+     "derived": {
+      "profile_parse_total_ms": 12.221,
+      "post_open_ms": 0.034573999999999216
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 1,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 5882.296,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 67.73743,
+     "prefill_ms": 5389.024453,
+     "decode_ms": 356.572067,
+     "latency_ms": 5745.699396,
+     "ttft_ms": 5389.115106,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 21.498,
+      "hash_ms": 0.0,
+      "parse_ms": 11.374,
+      "validate_ms": 0.102,
+      "embedded_ms": 0.0,
+      "rest_ms": 34.724,
+      "total_ms": 67.698
+     },
+     "derived": {
+      "profile_parse_total_ms": 11.476,
+      "post_open_ms": 0.03943000000001007
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 1,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6501.58,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 86.106641,
+     "prefill_ms": 5956.999681,
+     "decode_ms": 355.88788500000004,
+     "latency_ms": 6312.988276,
+     "ttft_ms": 5957.084956,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.97,
+      "hash_ms": 0.0,
+      "parse_ms": 12.654,
+      "validate_ms": 0.529,
+      "embedded_ms": 15.678,
+      "rest_ms": 36.236,
+      "total_ms": 86.068
+     },
+     "derived": {
+      "profile_parse_total_ms": 28.861,
+      "post_open_ms": 0.03864099999999837
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 2,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6671.414,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 82.03743800000001,
+     "prefill_ms": 6152.261133999999,
+     "decode_ms": 361.340251,
+     "latency_ms": 6513.742882,
+     "ttft_ms": 6152.387057,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 20.459,
+      "hash_ms": 0.0,
+      "parse_ms": 16.063,
+      "validate_ms": 0.137,
+      "embedded_ms": 0.0,
+      "rest_ms": 45.33,
+      "total_ms": 81.989
+     },
+     "derived": {
+      "profile_parse_total_ms": 16.2,
+      "post_open_ms": 0.04843800000000442
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 2,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6270.363,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 57.636639,
+     "prefill_ms": 5693.325286,
+     "decode_ms": 398.210441,
+     "latency_ms": 6091.675478,
+     "ttft_ms": 5693.444085,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 4.448,
+      "hash_ms": 0.0,
+      "parse_ms": 13.236,
+      "validate_ms": 0.358,
+      "embedded_ms": 13.743,
+      "rest_ms": 25.803,
+      "total_ms": 57.588
+     },
+     "derived": {
+      "profile_parse_total_ms": 27.337000000000003,
+      "post_open_ms": 0.04863900000000143
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 2,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6713.599,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 99.18701100000001,
+     "prefill_ms": 6178.142428,
+     "decode_ms": 338.66769,
+     "latency_ms": 6516.947983999999,
+     "ttft_ms": 6178.266395,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 25.257,
+      "hash_ms": 0.0,
+      "parse_ms": 9.405,
+      "validate_ms": 0.79,
+      "embedded_ms": 16.684,
+      "rest_ms": 46.98,
+      "total_ms": 99.116
+     },
+     "derived": {
+      "profile_parse_total_ms": 26.879,
+      "post_open_ms": 0.07101100000001281
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 3,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6295.906,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 49.916794,
+     "prefill_ms": 5691.1268,
+     "decode_ms": 435.607266,
+     "latency_ms": 6126.883175999999,
+     "ttft_ms": 5691.261174,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 3.443,
+      "hash_ms": 0.0,
+      "parse_ms": 13.185,
+      "validate_ms": 0.104,
+      "embedded_ms": 0.0,
+      "rest_ms": 33.146,
+      "total_ms": 49.878
+     },
+     "derived": {
+      "profile_parse_total_ms": 13.289,
+      "post_open_ms": 0.03879400000000288
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 3,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6574.492,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 92.701735,
+     "prefill_ms": 5917.509538,
+     "decode_ms": 441.233392,
+     "latency_ms": 6358.902096999999,
+     "ttft_ms": 5917.650965,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 21.561,
+      "hash_ms": 0.0,
+      "parse_ms": 7.92,
+      "validate_ms": 0.6,
+      "embedded_ms": 15.681,
+      "rest_ms": 46.888,
+      "total_ms": 92.65
+     },
+     "derived": {
+      "profile_parse_total_ms": 24.201,
+      "post_open_ms": 0.05173499999999365
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 3,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 7334.993,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 112.778052,
+     "prefill_ms": 6698.548076,
+     "decode_ms": 430.862235,
+     "latency_ms": 7129.540005,
+     "ttft_ms": 6698.664360999999,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 24.403,
+      "hash_ms": 0.0,
+      "parse_ms": 22.382,
+      "validate_ms": 0.59,
+      "embedded_ms": 23.954,
+      "rest_ms": 41.397,
+      "total_ms": 112.726
+     },
+     "derived": {
+      "profile_parse_total_ms": 46.926,
+      "post_open_ms": 0.05205200000000332
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 4,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6153.564,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 87.772161,
+     "prefill_ms": 5585.131934,
+     "decode_ms": 400.67192,
+     "latency_ms": 5985.913853,
+     "ttft_ms": 5585.229572,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.823,
+      "hash_ms": 0.0,
+      "parse_ms": 15.235,
+      "validate_ms": 0.497,
+      "embedded_ms": 16.905,
+      "rest_ms": 34.265,
+      "total_ms": 87.725
+     },
+     "derived": {
+      "profile_parse_total_ms": 32.637,
+      "post_open_ms": 0.04716100000000267
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 4,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6460.343,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 58.888791000000005,
+     "prefill_ms": 5863.747035,
+     "decode_ms": 416.179871,
+     "latency_ms": 6280.032226,
+     "ttft_ms": 5863.839854,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 23.304,
+      "hash_ms": 0.0,
+      "parse_ms": 3.842,
+      "validate_ms": 0.304,
+      "embedded_ms": 7.612,
+      "rest_ms": 23.791,
+      "total_ms": 58.854
+     },
+     "derived": {
+      "profile_parse_total_ms": 11.758,
+      "post_open_ms": 0.03479100000000557
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 4,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6830.94,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 93.460461,
+     "prefill_ms": 6269.0143020000005,
+     "decode_ms": 390.805558,
+     "latency_ms": 6660.000188,
+     "ttft_ms": 6269.152377,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 23.509,
+      "hash_ms": 0.0,
+      "parse_ms": 19.963,
+      "validate_ms": 0.157,
+      "embedded_ms": 0.0,
+      "rest_ms": 49.784,
+      "total_ms": 93.412
+     },
+     "derived": {
+      "profile_parse_total_ms": 20.12,
+      "post_open_ms": 0.048460999999988985
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 5,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6593.428,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 43.244901,
+     "prefill_ms": 6011.239733,
+     "decode_ms": 421.80758299999997,
+     "latency_ms": 6433.169397000001,
+     "ttft_ms": 6011.342608,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 4.705,
+      "hash_ms": 0.0,
+      "parse_ms": 4.04,
+      "validate_ms": 0.313,
+      "embedded_ms": 8.232,
+      "rest_ms": 25.914,
+      "total_ms": 43.204
+     },
+     "derived": {
+      "profile_parse_total_ms": 12.584999999999999,
+      "post_open_ms": 0.04090099999999808
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 5,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6523.048,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 57.288312,
+     "prefill_ms": 5962.724478,
+     "decode_ms": 395.881812,
+     "latency_ms": 6358.75533,
+     "ttft_ms": 5962.860737,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 3.847,
+      "hash_ms": 0.0,
+      "parse_ms": 15.635,
+      "validate_ms": 0.127,
+      "embedded_ms": 0.0,
+      "rest_ms": 37.635,
+      "total_ms": 57.244
+     },
+     "derived": {
+      "profile_parse_total_ms": 15.762,
+      "post_open_ms": 0.04431199999999791
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 5,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6751.145,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 100.09488599999999,
+     "prefill_ms": 6196.139349,
+     "decode_ms": 352.481851,
+     "latency_ms": 6548.726939,
+     "ttft_ms": 6196.22693,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 21.991,
+      "hash_ms": 0.0,
+      "parse_ms": 19.92,
+      "validate_ms": 0.565,
+      "embedded_ms": 19.887,
+      "rest_ms": 37.688,
+      "total_ms": 100.052
+     },
+     "derived": {
+      "profile_parse_total_ms": 40.372,
+      "post_open_ms": 0.04288599999998155
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 6,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6290.549,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 71.802655,
+     "prefill_ms": 5770.760564,
+     "decode_ms": 345.80102,
+     "latency_ms": 6116.6817790000005,
+     "ttft_ms": 5770.865953,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 21.642,
+      "hash_ms": 0.0,
+      "parse_ms": 5.457,
+      "validate_ms": 0.416,
+      "embedded_ms": 11.047,
+      "rest_ms": 33.201,
+      "total_ms": 71.763
+     },
+     "derived": {
+      "profile_parse_total_ms": 16.92,
+      "post_open_ms": 0.03965499999999622
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 6,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6682.57,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 65.312153,
+     "prefill_ms": 6160.408283,
+     "decode_ms": 357.487433,
+     "latency_ms": 6518.009486000001,
+     "ttft_ms": 6160.506618,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 20.922,
+      "hash_ms": 0.0,
+      "parse_ms": 13.191,
+      "validate_ms": 0.114,
+      "embedded_ms": 0.0,
+      "rest_ms": 31.042,
+      "total_ms": 65.27
+     },
+     "derived": {
+      "profile_parse_total_ms": 13.305000000000001,
+      "post_open_ms": 0.042152999999999
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 6,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6413.747,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 87.36264800000001,
+     "prefill_ms": 5795.674951999999,
+     "decode_ms": 449.965186,
+     "latency_ms": 6245.7507669999995,
+     "ttft_ms": 5795.773637,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.741,
+      "hash_ms": 0.0,
+      "parse_ms": 16.485,
+      "validate_ms": 0.457,
+      "embedded_ms": 16.779,
+      "rest_ms": 32.851,
+      "total_ms": 87.313
+     },
+     "derived": {
+      "profile_parse_total_ms": 33.721000000000004,
+      "post_open_ms": 0.0496480000000048
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 7,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 6211.263,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 65.872059,
+     "prefill_ms": 5695.8472489999995,
+     "decode_ms": 366.37888000000004,
+     "latency_ms": 6062.328166,
+     "ttft_ms": 5695.9378320000005,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 20.88,
+      "hash_ms": 0.0,
+      "parse_ms": 4.595,
+      "validate_ms": 0.416,
+      "embedded_ms": 9.195,
+      "rest_ms": 30.74,
+      "total_ms": 65.826
+     },
+     "derived": {
+      "profile_parse_total_ms": 14.206,
+      "post_open_ms": 0.04605899999999963
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 7,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6591.044,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 56.533319999999996,
+     "prefill_ms": 5835.22805,
+     "decode_ms": 575.211775,
+     "latency_ms": 6410.559881,
+     "ttft_ms": 5835.335884,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 20.462,
+      "hash_ms": 0.0,
+      "parse_ms": 9.533,
+      "validate_ms": 0.076,
+      "embedded_ms": 0.0,
+      "rest_ms": 26.425,
+      "total_ms": 56.497
+     },
+     "derived": {
+      "profile_parse_total_ms": 9.609,
+      "post_open_ms": 0.036319999999996355
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 7,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6806.932,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 106.262552,
+     "prefill_ms": 6177.525872,
+     "decode_ms": 437.289198,
+     "latency_ms": 6614.979615,
+     "ttft_ms": 6177.637058,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 22.084,
+      "hash_ms": 0.0,
+      "parse_ms": 21.086,
+      "validate_ms": 0.58,
+      "embedded_ms": 20.974,
+      "rest_ms": 41.494,
+      "total_ms": 106.217
+     },
+     "derived": {
+      "profile_parse_total_ms": 42.64,
+      "post_open_ms": 0.0455520000000007
+     }
+    },
+    {
+     "variant": "ukj",
+     "rep": 8,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/home/angel/Documentos/ukj-cabrita/out/olmoe-q2_k-p8_p.ukj"
+     ],
+     "env": {},
+     "wall_ms": 6911.105,
+     "evict": {
+      "pages": 625569,
+      "resident_after": 0
+     },
+     "load_ms": 60.023109,
+     "prefill_ms": 6335.741032,
+     "decode_ms": 433.9463,
+     "latency_ms": 6769.7850419999995,
+     "ttft_ms": 6335.8269390000005,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 19.126,
+      "hash_ms": 0.0,
+      "parse_ms": 10.083,
+      "validate_ms": 0.086,
+      "embedded_ms": 0.0,
+      "rest_ms": 30.687,
+      "total_ms": 59.982
+     },
+     "derived": {
+      "profile_parse_total_ms": 10.169,
+      "post_open_ms": 0.04110899999999873
+     }
+    },
+    {
+     "variant": "subs_new",
+     "rep": 8,
+     "order_seed": 20261220,
+     "binary": "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/home/angel/Documentos/ukj-cabrita/rust/target/release/cabrita",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {
+      "CABRITA_SUBS_PREFETCH": "0"
+     },
+     "wall_ms": 7204.332,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 44.115645,
+     "prefill_ms": 6524.066214,
+     "decode_ms": 530.919805,
+     "latency_ms": 7055.119978,
+     "ttft_ms": 6524.1842480000005,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": 0,
+     "prefetch": {
+      "advised_bytes": 0,
+      "budget_bytes": 0,
+      "expert_bytes": 0
+     },
+     "profile": {
+      "io_ms": 4.363,
+      "hash_ms": 0.0,
+      "parse_ms": 4.113,
+      "validate_ms": 0.379,
+      "embedded_ms": 8.512,
+      "rest_ms": 26.713,
+      "total_ms": 44.079
+     },
+     "derived": {
+      "profile_parse_total_ms": 13.004000000000001,
+      "post_open_ms": 0.03664500000000004
+     }
+    },
+    {
+     "variant": "subs_baseline_old",
+     "rep": 8,
+     "order_seed": 20261220,
+     "binary": "/tmp/opencode/iss43/cabrita-baseline-prof",
+     "target": "/tmp/opencode/iss43/olmoe.subs",
+     "cmd": [
+      "/tmp/opencode/iss43/cabrita-baseline-prof",
+      "bench",
+      "--prompt",
+      "hi",
+      "--tokens",
+      "1",
+      "--ctx",
+      "64",
+      "--json",
+      "--drop-page-cache",
+      "/tmp/opencode/iss43/olmoe.subs"
+     ],
+     "env": {},
+     "wall_ms": 6966.713,
+     "evict": {
+      "pages": 625672,
+      "resident_after": 0
+     },
+     "load_ms": 82.492339,
+     "prefill_ms": 6360.959603,
+     "decode_ms": 438.271097,
+     "latency_ms": 6799.355649,
+     "ttft_ms": 6361.072539000001,
+     "prompt_tokens": 12,
+     "generated_tokens": 1,
+     "prefetch_advised_bytes": null,
+     "prefetch": null,
+     "profile": {
+      "io_ms": 20.822,
+      "hash_ms": 0.0,
+      "parse_ms": 13.48,
+      "validate_ms": 0.472,
+      "embedded_ms": 16.511,
+      "rest_ms": 31.167,
+      "total_ms": 82.452
+     },
+     "derived": {
+      "profile_parse_total_ms": 30.463,
+      "post_open_ms": 0.04033900000000301
+     }
+    }
+   ]
+  }
+ },
+ "finished": "2026-12-17T12:08:57-0400",
+ "branch": "unoangel27/iss-43-f53b-optimizacion-del-subs-sin-regresion",
+ "base_commit": "3d0cae1",
+ "final_defaults": {
+  "prefetch_enabled_by_default": false,
+  "enable_env": "CABRITA_SUBS_PREFETCH=1",
+  "budget_env": "CABRITA_PREFETCH_MB",
+  "budget_default_mb_decimal": 64,
+  "per_layer_cap": "la mitad de los bytes de expertos de la capa",
+  "note": "Las variantes fijaron CABRITA_SUBS_PREFETCH=1/0 explícitamente; el prefetch quedó opt-in (off por defecto) tras la medida, sin cambiar las muestras."
+ }
+}

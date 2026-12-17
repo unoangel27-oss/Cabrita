@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::format::{MAX_HEADER, PREAMBLE_LEN, TRAILER_LEN};
+use crate::loadprof::PhaseTimer;
 
 const BUF: usize = 16 * 1024 * 1024;
 
@@ -56,6 +57,7 @@ pub fn read_container_versions(
     verify_trailer: bool,
 ) -> Result<Container> {
     let path = path.to_path_buf();
+    let io_timer = PhaseTimer::io();
     let mut f = File::open(&path)
         .map_err(|e| Error::new(format!("no se puede abrir {}: {e}", path.display())))?;
     let size = f.metadata()?.len();
@@ -124,8 +126,12 @@ pub fn read_container_versions(
         )));
     }
 
+    // La lectura de preámbulo y cabecera ya está contada como E/S de apertura;
+    // el hash del payload y del trailer se mide aparte.
+    drop(io_timer);
     let mut file_sha = None;
     if verify_payload || verify_trailer {
+        let _hash_timer = PhaseTimer::hash();
         let total = payload_offset + payload_len;
         let mut h_file = Sha256::new();
         let mut h_payload = Sha256::new();

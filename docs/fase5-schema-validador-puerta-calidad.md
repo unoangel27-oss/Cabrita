@@ -140,7 +140,7 @@ La corrida con el corpus completo (798 bytes) no terminó en 30 min y se
 cortó con `timeout` (exit 124); con 300 bytes tardó ~67 min. Con build
 release y `--no-verify-payload` baja bastante, pero no está medido aquí.
 Los datos crudos completos están en
-[`../benchmarks/results/schema_gate.json`](../benchmarks/results/schema_gate.json).
+[`benchmarks/results/schema_gate.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/schema_gate.json).
 
 ## Pruebas y verificación
 

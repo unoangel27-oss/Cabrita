@@ -199,13 +199,13 @@ Exit code `0` = valid (warnings allowed), `1` = invalid, `2` = usage/IO error. `
 
 `cabrita gate <candidate> --text <corpus> --master <reference> [--ids <tokens.json>] [--qa <tasks.jsonl>] [--ctx N]` runs the quality gate: manifest validation first (an invalid manifest rejects **before** any measurement), then perplexity on the corpus, top-1 agreement with the master on the same positions, and accuracy on the multiple-choice task suite. Thresholds are flags: `--perplexity-max` (default 30), `--top1-min` (0.9), `--qa-min` (0.5); a metric that cannot be measured (no QA file, no master) counts as a rejection with a note explaining why. Verdict is binary: `accepted` → exit `0`, `rejected` → exit `1`; usage/IO errors are `2`. The master is evaluated first and released (only its top-1 ids are kept), so two 11.6 GB models never sit in RAM together on a 13 GB machine. `--json` reports `verdict`, `thresholds`, `metrics[]` (name, threshold, value, pass, note), `schema`, `tokens` and `executed`.
 
-**Known divergence (reported, not hidden):** `parse_density` (F5.2) also accepts the alias `p_p` and the codes `p9_p`…`p12_p`, which are real densities the converter can write; the validator and the JSON mirror reject them with `UKJ-SCHEMA-103` so that a *manifest* only ever declares the canonical `p1_p`…`p8_p`. Measured numbers for the gate (real gpt-oss-20b candidate + master and the tiny fixture) are in [`benchmarks/results/schema_gate.json`](../benchmarks/results/schema_gate.json).
+**Known divergence (reported, not hidden):** `parse_density` (F5.2) also accepts the alias `p_p` and the codes `p9_p`…`p12_p`, which are real densities the converter can write; the validator and the JSON mirror reject them with `UKJ-SCHEMA-103` so that a *manifest* only ever declares the canonical `p1_p`…`p8_p`. Measured numbers for the gate (real gpt-oss-20b candidate + master and the tiny fixture) are in [`benchmarks/results/schema_gate.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/schema_gate.json).
 
 ### Candidate architecture bank (F5.6)
 
 `cabrita banco --candidata <name>=<manifest.json>,<weights.ukj> [--candidata …] --text <corpus> --master <reference> --qa <tasks.jsonl>` builds one `.ukj` per candidate and evaluates all of them **on the same corpus and the same hardware**, printing one comparison table (`candidata · esquema · tok/s (mediana [min-max]) · RSS pico MB · Cached MB · bytes/token · ppl · top1 · qa · veredicto`).
 
-Construction copies the source payload byte for byte (streaming, so an 11.6 GB file never lands in RAM), injects the manifest as `architecture` and recomputes header and trailer; the result is an ordinary `.ukj` that `verify`, `inspect`, `chat`, `schema` and `gate` open as usual. Quality is **not** re-implemented: each row comes from `cabrita gate` (F5.5) and each measurement from `cabrita bench` (n runs, median + range like F5.4). Exit codes: `0` all candidates accepted, `1` some rejected (schema or threshold), `2` usage/IO/build error, `3` some candidate does not fit `--ram-budget`. `--build-only` limits the run to construction + schema (no corpus or master needed), `--json` writes the exact command, the environment (CPU, RAM, ctx, runs, whether the page cache was purged) and the rows. Details in [`fase5-banco-arquitecturas-candidatas.md`](fase5-banco-arquitecturas-candidatas.md); measured numbers in [`benchmarks/results/candidate_bank.json`](../benchmarks/results/candidate_bank.json).
+Construction copies the source payload byte for byte (streaming, so an 11.6 GB file never lands in RAM), injects the manifest as `architecture` and recomputes header and trailer; the result is an ordinary `.ukj` that `verify`, `inspect`, `chat`, `schema` and `gate` open as usual. Quality is **not** re-implemented: each row comes from `cabrita gate` (F5.5) and each measurement from `cabrita bench` (n runs, median + range like F5.4). Exit codes: `0` all candidates accepted, `1` some rejected (schema or threshold), `2` usage/IO/build error, `3` some candidate does not fit `--ram-budget`. `--build-only` limits the run to construction + schema (no corpus or master needed), `--json` writes the exact command, the environment (CPU, RAM, ctx, runs, whether the page cache was purged) and the rows. Details in [`fase5-banco-arquitecturas-candidatas.md`](fase5-banco-arquitecturas-candidatas.md); measured numbers in [`benchmarks/results/candidate_bank.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/candidate_bank.json).
 
 ### Sharding v2
 
@@ -329,7 +329,7 @@ JSON output adds `tic_state`, `tic_reports` and `tic_budget`; control events go
 to `.ops.jsonl` as `operator: "tic-control"`. Measurements, test coverage and
 the full rationale are in
 [`fase5-tics-control-arquitectura-presupuesto.md`](fase5-tics-control-arquitectura-presupuesto.md)
-and [`../benchmarks/results/tics_control.json`](../benchmarks/results/tics_control.json).
+and [`benchmarks/results/tics_control.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/tics_control.json).
 
 ### Audit log
 
@@ -917,7 +917,7 @@ not save RAM by itself (it pins and reserves pages). Rejection under
 'expert' (residente planificado 2566 MB = caché de expertos 256 MB + congelado
 2076 MB + KV 134 MB + activaciones 36 MB + base 64 MB)`; the MB breakdown adds
 up to the rounded total (largest-remainder rounding). Raw runs:
-[`../benchmarks/results/tics_control.json`](../benchmarks/results/tics_control.json).
+[`benchmarks/results/tics_control.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/tics_control.json).
 
 ## 8. Interoperability and tests
 

@@ -49,25 +49,36 @@ fn main() {
     }
     let warm_s = t.elapsed().as_secs_f64() / iters as f64;
 
-    // mmap soltando las páginas antes de cada pasada.
-    let t = Instant::now();
-    for _ in 0..iters {
-        unsafe {
-            let ptr = mmap.as_ptr().add(offset) as *mut libc::c_void;
-            libc::madvise(ptr, len, libc::MADV_DONTNEED);
-        }
-        quant::matvec(qt, &mmap[offset..offset + len], rows, cols, &x, &mut out).unwrap();
-    }
-    let drop_s = t.elapsed().as_secs_f64() / iters as f64;
-
     let gb = len as f64 / 1e9;
-    println!(
-        "heap {:.2} ms ({:.1} GB/s) · mmap caliente {:.2} ms ({:.1} GB/s) · mmap DONTNEED {:.2} ms ({:.1} GB/s)",
+    print!(
+        "heap {:.2} ms ({:.1} GB/s) · mmap caliente {:.2} ms ({:.1} GB/s)",
         heap_s * 1000.0,
         gb / heap_s,
         warm_s * 1000.0,
-        gb / warm_s,
-        drop_s * 1000.0,
-        gb / drop_s
+        gb / warm_s
     );
+    #[cfg(unix)]
+    {
+        // mmap soltando las páginas antes de cada pasada.
+        let t = Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                let ptr = mmap.as_ptr().add(offset) as *mut libc::c_void;
+                libc::madvise(ptr, len, libc::MADV_DONTNEED);
+            }
+            quant::matvec(qt, &mmap[offset..offset + len], rows, cols, &x, &mut out).unwrap();
+        }
+        let drop_s = t.elapsed().as_secs_f64() / iters as f64;
+        println!(
+            " · mmap DONTNEED {:.2} ms ({:.1} GB/s)",
+            drop_s * 1000.0,
+            gb / drop_s
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows no expone madvise/MADV_DONTNEED: se omite esa variante en
+        // lugar de inventar una cifra.
+        println!(" · mmap DONTNEED no disponible en esta plataforma");
+    }
 }

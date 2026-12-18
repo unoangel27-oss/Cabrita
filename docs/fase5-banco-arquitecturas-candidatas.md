@@ -150,7 +150,7 @@ repo solo tiene una fuente de pesos por familia (gpt-oss-20b y OLMoE) y el
 manifiesto debe describir al contenedor (`UKJ-SCHEMA-203`): una comparación
 real de dos arquitecturas distintas exige un segundo modelo con pesos
 propios. Las cifras exactas, los comandos y los tres rechazos están en
-[`benchmarks/results/candidate_bank.json`](../benchmarks/results/candidate_bank.json).
+[`benchmarks/results/candidate_bank.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/candidate_bank.json).
 
 **Rechazos reproducidos** (fixture `tiny-olmoe-continue.ukj`, exit 1 / 3):
 

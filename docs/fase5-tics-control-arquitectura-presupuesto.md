@@ -138,7 +138,7 @@ el presupuesto). Las respuestas cambian al limitar expertos o apagar capas
 (`Hello` → `the main` / `alleg alleg`) y vuelven bit a bit a la salida original
 al revertir, como cubren los tests. La salida con `freeze attention` es
 idéntica (`Hello`). Datos crudos, comandos y rechazo de presupuesto en
-[`../benchmarks/results/tics_control.json`](../benchmarks/results/tics_control.json).
+[`benchmarks/results/tics_control.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/tics_control.json).
 
 ## Pruebas y verificación
 

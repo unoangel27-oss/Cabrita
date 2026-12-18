@@ -64,3 +64,4 @@ Binarios: `bin/ukj-convert` (conversor GGUF→UKJ) y `rust/target/release/cabrit
 - Los `.ukj` son gigantes (`out/` ronda los 42 GB) y **no se commitean**: `out/`, `model/`, `site/`, `dist/`, `tools/`, `investigacion/`, `rust/target/` están en `.gitignore`.
 - La sección “Tests” del `README.md` puede estar desactualizada: cuenta el árbol o corre los tests antes de citar cifras.
 - `dist/cabrita.exe` nunca se ejecutó: en esta máquina no hay Windows ni Wine; solo está validado como binario PE32+.
+- `rust/examples/mmap_bench.rs` omite `MADV_DONTNEED` fuera de Unix (Windows) para que `cargo test` compile en CI; `docs/` enlaza los resultados de `benchmarks/` con URL de GitHub (`main`) para que `mkdocs build --strict` no avise de destinos fuera de `docs/`.

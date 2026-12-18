@@ -80,7 +80,7 @@ Equipo: AMD Ryzen 7 5825U (16 hilos), 14,48 GB de RAM (13,5 GiB;
 Modelo: `out/gpt-oss-20b-p8_p.ukj` (11 615 242 616 B, gpt-oss-20b Q4_K_S).
 Build release en CPU, `--expert-cache-mb 3072`, verificación SHA-256 por
 defecto, temperatura 0 y seed 42. Datos en
-[`benchmarks/results/f57_tools_cli.json`](../benchmarks/results/f57_tools_cli.json).
+[`benchmarks/results/f57_tools_cli.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/f57_tools_cli.json).
 
 1. **`calcular`**
 

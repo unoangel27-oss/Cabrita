@@ -155,9 +155,9 @@ eliminó (ver abajo).
 
 ### Ruta real: `chat` con hash por defecto
 
-Protocolo y datos crudos: [`benchmarks/f53b_prefetch.py`](../benchmarks/f53b_prefetch.py)
+Protocolo y datos crudos: [`benchmarks/f53b_prefetch.py`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/f53b_prefetch.py)
 con `python3 benchmarks/f53b_prefetch.py --n 9`, resultados en
-[`benchmarks/results/f53b_subs_prefetch.json`](../benchmarks/results/f53b_subs_prefetch.json).
+[`benchmarks/results/f53b_subs_prefetch.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/f53b_subs_prefetch.json).
 El script deriva `out/olmoe-q2_k-p8_p.subs` de `out/olmoe-q2_k-p8_p.ukj` y lo
 regenera con `cabrita subs extract` si no existe; `--baseline-bin` es opcional
 (sin ese flag omite la suite `bench_no_hash` del binario previo con un aviso).
@@ -252,7 +252,7 @@ hash confirman que el coste de apertura ya es indistinguible del `.ukj`.
 
 Lo que sí es determinista y antes no existía: el modelo corre con el `.subs`
 solo, sin `.ukj` y sin recorrer la lista de tensores. Los datos crudos están en
-[`../benchmarks/results/subs_v2.json`](../benchmarks/results/subs_v2.json).
+[`benchmarks/results/subs_v2.json`](https://github.com/unoangel27-oss/Cabrita/blob/main/benchmarks/results/subs_v2.json).
 
 ## Pruebas
 

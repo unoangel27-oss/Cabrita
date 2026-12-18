@@ -69,7 +69,8 @@ pub fn parse_candidate(spec: &str) -> Result<Candidate> {
     })?;
     let name = name.trim();
     if name.is_empty()
-        || name.contains(std::path::MAIN_SEPARATOR)
+        || name.contains('/')
+        || name.contains('\\')
         || name == "."
         || name == ".."
         || name.contains(',')
@@ -522,6 +523,7 @@ mod tests {
             "alpha",
             "=a.json,b.ukj",
             "a/b=a.json,b.ukj",
+            "a\\b=a.json,b.ukj",
             "a=a.json",
             "a=,b.ukj",
             "a=a.json,",

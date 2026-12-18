@@ -1473,8 +1473,12 @@ mod tests {
             .unwrap_err();
         assert!(escape.contains("fuera del directorio"), "{escape}");
 
+        let abs_path = std::env::temp_dir().join("cabrita-fuera-del-cwd.txt");
         let abs = reg
-            .call("leer_fichero", &json!({"ruta": "/etc/passwd"}))
+            .call(
+                "leer_fichero",
+                &json!({"ruta": abs_path.display().to_string()}),
+            )
             .unwrap_err();
         assert!(abs.contains("relativa"), "{abs}");
 

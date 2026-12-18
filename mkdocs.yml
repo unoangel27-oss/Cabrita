@@ -93,6 +93,7 @@ nav:
   - Specification:
       - Introduction: spec/index.md
       - UKJ v1 Format (implementation): formato-ukj-v1.md
+      - F5.7 CLI with tools: fase5-cli-tools-integradas.md
       - UKJ v1 Specification: spec/ukj-spec-v1.md
       - Identity: spec/identidad.md
       - Files: spec/archivos.md

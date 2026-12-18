@@ -1,0 +1,150 @@
+{
+  "issue": "ISS-44 · F5.7 · CLI propia con tools integradas",
+  "date": "2026-12-17",
+  "hardware": {
+    "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
+    "cores": "16",
+    "ram_gb": 13.5,
+    "os": "Linux-6.14.0-37-generic-x86_64-with-glibc2.39"
+  },
+  "model": {
+    "ukj": "out/gpt-oss-20b-p8_p.ukj",
+    "tamano_bytes": 11615242616,
+    "arquitectura": "gpt-oss-20b",
+    "cuantizacion": "Q4_K_S"
+  },
+  "protocolo": "Desde la raíz del repo, build release, CPU, --expert-cache-mb 3072, verificación SHA-256 por defecto, temperatura 0 (greedy) y seed 42; el modelo elige la herramienta y la CLI ejecuta el bucle modelo→herramienta→modelo. Ningún dato de red ni clave externa.",
+  "ejecuciones": {
+    "calcular": {
+      "peticion": "¿Cuánto es (2560.98 - 1377.34) / 2560.98 * 100? Usa la herramienta calcular.",
+      "comando": "./rust/target/release/cabrita tools out/gpt-oss-20b-p8_p.ukj --prompt \"¿Cuánto es (2560.98 - 1377.34) / 2560.98 * 100? Usa la herramienta calcular.\" --expert-cache-mb 3072 --json --max-tokens 256",
+      "model_id": "gpt-oss-20b-q4_k_s-p8_p",
+      "file": "out/gpt-oss-20b-p8_p.ukj",
+      "wire": "harmony",
+      "load_ms": 38987.368,
+      "total_ms": 118381.802,
+      "turns": 2,
+      "response": "El resultado es **46.21824457824739**.",
+      "events": [
+        {
+          "args": {
+            "expresion": "(2560.98 - 1377.34) / 2560.98 * 100"
+          },
+          "duration_ms": 0.015226,
+          "ok": true,
+          "result": {
+            "expresion": "(2560.98 - 1377.34) / 2560.98 * 100",
+            "ok": true,
+            "resultado": 46.21824457824739
+          },
+          "tool": "calcular",
+          "turn": 1
+        }
+      ],
+      "metrics": [
+        {
+          "ctx_capacity": 1024,
+          "ctx_used": 568,
+          "decode_ms": 24630.657,
+          "density": "p8_p",
+          "generated_tokens": 80,
+          "kv_cache_mb": 96.0,
+          "latency_ms": 63946.189,
+          "peak_rss_mb": 4457.288,
+          "prefill_ms": 39291.055,
+          "prompt_tokens": 488,
+          "rss_mb": 4457.288,
+          "stop": "tool_call",
+          "tokens_per_s": 3.248,
+          "total_tokens_per_s": 1.251,
+          "ttft_ms": 39291.282
+        },
+        {
+          "ctx_capacity": 1024,
+          "ctx_used": 635,
+          "decode_ms": 3677.475,
+          "density": "p8_p",
+          "generated_tokens": 17,
+          "kv_cache_mb": 96.0,
+          "latency_ms": 54349.515,
+          "peak_rss_mb": 4508.996,
+          "prefill_ms": 50666.643,
+          "prompt_tokens": 618,
+          "rss_mb": 4498.842,
+          "stop": "eos",
+          "tokens_per_s": 4.623,
+          "total_tokens_per_s": 0.313,
+          "ttft_ms": 50666.929
+        }
+      ],
+      "nota": "El resultado 46.21824457824739 coincide con (2560.98 - 1377.34) / 2560.98 * 100."
+    },
+    "leer_fichero": {
+      "peticion": "Usa la herramienta leer_fichero para leer rust/src/error.rs y dime el nombre exacto del struct que define.",
+      "comando": "./rust/target/release/cabrita tools out/gpt-oss-20b-p8_p.ukj --prompt \"Usa la herramienta leer_fichero para leer rust/src/error.rs y dime el nombre exacto del struct que define.\" --expert-cache-mb 3072 --json --max-tokens 256",
+      "model_id": "gpt-oss-20b-q4_k_s-p8_p",
+      "file": "out/gpt-oss-20b-p8_p.ukj",
+      "wire": "harmony",
+      "load_ms": 28816.981,
+      "total_ms": 159765.689,
+      "turns": 2,
+      "response": "El fichero define el **struct `Error`**.",
+      "events": [
+        {
+          "args": {
+            "ruta": "rust/src/error.rs"
+          },
+          "duration_ms": 0.986759,
+          "ok": true,
+          "result": {
+            "bytes": 719,
+            "bytes_devueltos": 719,
+            "contenido": "use std::fmt;\n\n#[derive(Debug)]\npub struct Error {\n    message: String,\n}\n\nimpl Error {\n    pub fn new(message: impl Into<String>) -> Self {\n        Self {\n            message: message.into(),\n        }\n    }\n}\n\nimpl fmt::Display for Error {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.write_str(&self.message)\n    }\n}\n\nimpl std::error::Error for Error {}\n\nimpl From<std::io::Error> for Error {\n    fn from(value: std::io::Error) -> Self {\n        Self::new(value.to_string())\n    }\n}\n\nimpl From<serde_json::Error> for Error {\n    fn from(value: serde_json::Error) -> Self {\n        Self::new(format!(\"JSON inválido: {value}\"))\n    }\n}\n\npub type Result<T> = std::result::Result<T, Error>;\n",
+            "ok": true,
+            "ruta": "rust/src/error.rs",
+            "truncado": false
+          },
+          "tool": "leer_fichero",
+          "turn": 1
+        }
+      ],
+      "metrics": [
+        {
+          "ctx_capacity": 1024,
+          "ctx_used": 526,
+          "decode_ms": 13059.227,
+          "density": "p8_p",
+          "generated_tokens": 43,
+          "kv_cache_mb": 96.0,
+          "latency_ms": 58628.334,
+          "peak_rss_mb": 4627.464,
+          "prefill_ms": 45551.045,
+          "prompt_tokens": 483,
+          "rss_mb": 4626.969,
+          "stop": "tool_call",
+          "tokens_per_s": 3.293,
+          "total_tokens_per_s": 0.733,
+          "ttft_ms": 45551.454
+        },
+        {
+          "ctx_capacity": 1024,
+          "ctx_used": 876,
+          "decode_ms": 21488.736,
+          "density": "p8_p",
+          "generated_tokens": 74,
+          "kv_cache_mb": 96.0,
+          "latency_ms": 101087.258,
+          "peak_rss_mb": 4678.427,
+          "prefill_ms": 79569.843,
+          "prompt_tokens": 802,
+          "rss_mb": 4644.209,
+          "stop": "eos",
+          "tokens_per_s": 3.444,
+          "total_tokens_per_s": 0.732,
+          "ttft_ms": 79570.457
+        }
+      ],
+      "nota": "La herramienta leyó los 719 bytes de rust/src/error.rs (rust/src/error.rs ocupa 719 bytes; bytes_devueltos = 719) y el modelo respondió con struct Error."
+    }
+  }
+}

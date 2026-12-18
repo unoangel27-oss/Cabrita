@@ -9,7 +9,7 @@ Instrucción permanente para cualquier agente que trabaje en este repo. Corta, h
 ## Estado (ver `docs/roadmap.md`, no lo inventes)
 
 - Fases 0–2 completas: conversión GGUF→UKJ, `.subs`, `inspect`/`verify`, inferencia nativa, router de mundos, `p_p`, servidor + GUI, empaquetado AppImage/`.exe`.
-- Hechas: **F3.1–F3.4**, **F4.1**, **F5.1–F5.6**. Pendientes: **F3.5–F3.8**, **F4.2–F4.6**.
+- Hechas: **F3.1–F3.4**, **F4.1**, **F5.1–F5.7**. Pendientes: **F3.5–F3.8**, **F4.2–F4.6**.
 - gpt-oss-20b corre de extremo a extremo pero lento (0,78–0,91 tok/s frente a 11,1–11,4 de llama.cpp en esta laptop): la brecha es del motor, no del modelo.
 
 ## Comandos esenciales
@@ -17,7 +17,7 @@ Instrucción permanente para cualquier agente que trabaje en este repo. Corta, h
 ```bash
 # Rust (desde rust/)
 cargo build --release
-cargo test              # 166 tests: 111 lib + 4 CLI + 51 integración
+cargo test              # 182 tests: 125 lib + 4 CLI + 53 integración
 cargo fmt --check
 
 # Python (desde converter/)
@@ -34,13 +34,13 @@ python3 benchmarks/f53b_prefetch.py --n 1 --out /tmp/opencode/f53b_smoke.json
 mkdocs build --strict   # genera site/, ignorado por git
 ```
 
-Binarios: `bin/ukj-convert` (conversor GGUF→UKJ) y `rust/target/release/cabrita` con los subcomandos `inspect`, `verify`, `subs`, `chat`, `bench`, `budget`, `loadbench`, `route`, `world`, `eval`, `schema`, `gate`, `banco`, `serve`, `tics`, `vulkan`, `parity`, `tokenize`, `memory`.
+Binarios: `bin/ukj-convert` (conversor GGUF→UKJ) y `rust/target/release/cabrita` con los subcomandos `inspect`, `verify`, `subs`, `chat`, `bench`, `budget`, `loadbench`, `route`, `world`, `eval`, `schema`, `gate`, `banco`, `tools`, `serve`, `tics`, `vulkan`, `parity`, `tokenize`, `memory`.
 
 ## Reglas duras del flujo
 
 - **Cero push a GitHub sin visto bueno explícito del usuario.** Los pushes los hace @Gestionador; nunca a mano sin aprobación.
 - **`rust/src/gemv.rs` es ajeno e intocable:** está modificado en local y **nunca** se commitea.
-- **Barra de calidad antes de entregar:** `cargo test` en verde (166), `cargo fmt --check` limpio y 54 tests de Python OK. No bajar la barra.
+- **Barra de calidad antes de entregar:** `cargo test` en verde (182), `cargo fmt --check` limpio y 54 tests de Python OK. No bajar la barra.
 - **Unidades decimales:** 1 GB = 1000 MB = 1e6 B. Toda cifra medida lleva fuente y el comando exacto; nada de “idéntico” sin matizar.
 - **Medidas comparativas nuevas con n≥9:** mediana, rango y t de Welch aproximada (dos colas); si el ruido no sostiene la diferencia, no se afirma. Las tablas históricas con n=3 se conservan como tales y no se elevan a afirmación fuerte.
 - **Autoría de commits:** `Issiax <359653852+unoangel27-oss@users.noreply.github.com>` (config global ya puesta). Sin tráiler de coautoría de OpenBot.

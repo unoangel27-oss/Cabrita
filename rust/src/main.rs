@@ -18,6 +18,10 @@ use cabrita::operators::{
 use cabrita::router::{evaluate_holdout, Activation, ActivationPolicy, TinyRouter, WorldTaxonomy};
 use cabrita::routes::{build_plan, LoadStats};
 use cabrita::server::{serve, ServeOptions};
+use cabrita::tools::{
+    format_tool_catalog, run_tool_agent, ModelEngine, ToolEvent, ToolRegistry, ToolRun,
+    ToolRunConfig,
+};
 use cabrita::{
     backup_worlds, ensure_subs, extract_subs, format_summary, inspect_report, restore_worlds,
     retrain_worlds, verify_report, verify_subs, UkjFile,
@@ -44,6 +48,8 @@ enum Command {
     Subs(SubsArgs),
     /// Chat CPU nativo con streaming y métricas
     Chat(ChatArgs),
+    /// Asistente local con herramientas integradas (leer, listar, calcular, inspeccionar)
+    Tools(ToolsArgs),
     /// Genera tokens y reporta métricas sin REPL
     Bench(BenchArgs),
     /// Contabilidad de bytes por tensor/token y presupuesto de RAM (F4.1)
@@ -321,6 +327,43 @@ struct ChatArgs {
     /// Tics de arquitectura y presupuesto (F5.4)
     #[command(flatten)]
     tic_controls: TicControlArgs,
+}
+
+#[derive(Args)]
+struct ToolsArgs {
+    /// Modelo .ukj o .subs (opcional con --list-tools)
+    file: Option<PathBuf>,
+    /// Petición del usuario; sin este flag arranca un REPL
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Muestra el catálogo de herramientas integradas y sale
+    #[arg(long)]
+    list_tools: bool,
+    /// System prompt adicional (opcional)
+    #[arg(long)]
+    system: Option<String>,
+    /// Turnos máximos modelo → herramienta → modelo
+    #[arg(long, default_value_t = 4)]
+    max_turns: usize,
+    /// Tokens máximos por turno del modelo
+    #[arg(long, default_value_t = 384)]
+    max_tokens: usize,
+    /// Temperatura de muestreo (0 = determinista)
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f32,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 1024)]
+    ctx: usize,
+    /// Caché LRU de expertos residentes (MB; 0 = streaming con MADV_DONTNEED)
+    #[arg(long, default_value_t = 3072)]
+    expert_cache_mb: usize,
+    /// Omite la verificación SHA-256 del payload y del trailer al abrir
+    #[arg(long)]
+    no_verify_payload: bool,
+    /// Salida JSON (respuesta, eventos y métricas)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -1407,6 +1450,193 @@ fn print_activation(activation: &Activation, experts: usize) {
         .map(|w| format!("{} {:.0}%", w.label, w.probability * 100.0))
         .collect();
     eprintln!("router: {} · {experts} expertos/capa", worlds.join(" + "));
+}
+
+fn print_tool_event(ev: &ToolEvent) {
+    let args = serde_json::to_string(&ev.args).unwrap_or_else(|_| "{}".to_string());
+    if ev.ok {
+        eprintln!(
+            "[tool turno {}] {}({}) → ok ({:.2} ms)",
+            ev.turn, ev.tool, args, ev.duration_ms
+        );
+    } else {
+        let err = ev
+            .result
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("error desconocido");
+        eprintln!(
+            "[tool turno {}] {}({}) → error: {err}",
+            ev.turn, ev.tool, args
+        );
+    }
+}
+
+fn execute_tool_run(
+    engine: &mut ModelEngine,
+    registry: &ToolRegistry,
+    prompt: &str,
+    cfg: &ToolRunConfig,
+    json: bool,
+) -> cabrita::Result<ToolRun> {
+    let mut on_event = |ev: &ToolEvent| {
+        if !json {
+            print_tool_event(ev);
+        }
+    };
+    run_tool_agent(engine, registry, prompt, cfg, &mut on_event)
+}
+
+fn render_tool_run(
+    engine: &ModelEngine,
+    registry: &ToolRegistry,
+    file: &Path,
+    load_ms: f64,
+    run: &ToolRun,
+    json: bool,
+) {
+    if json {
+        print_json(&serde_json::json!({
+            "model_id": engine.model.model_id(),
+            "file": file.display().to_string(),
+            "wire": run.wire,
+            "load_ms": load_ms,
+            "response": run.response,
+            "turns": run.turns,
+            "events": run.events,
+            "metrics": run.metrics,
+            "total_ms": run.total_ms,
+            "tools": registry.names(),
+        }));
+    } else {
+        println!("{}", run.response);
+        let errors = run.events.iter().filter(|e| !e.ok).count();
+        eprintln!(
+            "tools: {} llamada(s), {} error(es) · {} turno(s) · {:.0} ms · ruta {}",
+            run.events.len(),
+            errors,
+            run.turns,
+            run.total_ms,
+            run.wire
+        );
+    }
+}
+
+fn repl_tools(
+    engine: &mut ModelEngine,
+    registry: &ToolRegistry,
+    file: &Path,
+    cfg: &ToolRunConfig,
+    json: bool,
+) -> ExitCode {
+    println!("Cabrita tools · /exit para salir · /tools para ver el catálogo");
+    let stdin = io::stdin();
+    loop {
+        print!("tú> ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("error leyendo stdin: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/exit" || line == "/quit" {
+            break;
+        }
+        if line == "/tools" {
+            print!("{}", format_tool_catalog(registry));
+            continue;
+        }
+        match execute_tool_run(engine, registry, line, cfg, json) {
+            Ok(run) => render_tool_run(engine, registry, file, 0.0, &run, json),
+            Err(e) => eprintln!("error: {e}"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_tools(args: ToolsArgs) -> ExitCode {
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("error: no se pudo obtener el directorio de trabajo: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let registry = ToolRegistry::new(cwd);
+    if args.list_tools {
+        if args.json {
+            print_json(&registry.catalog_json());
+        } else {
+            print!("{}", format_tool_catalog(&registry));
+        }
+        return ExitCode::SUCCESS;
+    }
+    let Some(file) = args.file.clone() else {
+        eprintln!("error: falta el modelo .ukj o .subs (o usa --list-tools)");
+        return ExitCode::from(2);
+    };
+    if args.max_turns == 0 {
+        eprintln!("error: --max-turns debe ser al menos 1");
+        return ExitCode::from(2);
+    }
+    let verify = !args.no_verify_payload;
+    if verify {
+        eprintln!("verificando payload y trailer…");
+    } else {
+        eprintln!("aviso: payload no verificado (--no-verify-payload)");
+    }
+    let load_start = Instant::now();
+    let model = if verify {
+        OlmoeModel::open_verified(&file)
+    } else {
+        OlmoeModel::open(&file)
+    };
+    let model = match model {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut engine = ModelEngine::new(model);
+    engine.model.set_expert_cache_mb(args.expert_cache_mb);
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    let cfg = ToolRunConfig {
+        max_turns: args.max_turns,
+        gen: GenOptions {
+            max_tokens: args.max_tokens,
+            temperature: args.temperature,
+            top_k: 40,
+            top_p: 0.9,
+            repetition_penalty: 1.0,
+            seed: args.seed,
+            stream: false,
+        },
+        ctx: args.ctx,
+        system: args.system.clone(),
+    };
+    if let Some(prompt) = &args.prompt {
+        match execute_tool_run(&mut engine, &registry, prompt, &cfg, args.json) {
+            Ok(run) => {
+                render_tool_run(&engine, &registry, &file, load_ms, &run, args.json);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        }
+    } else {
+        repl_tools(&mut engine, &registry, &file, &cfg, args.json)
+    }
 }
 
 fn cmd_chat(args: ChatArgs) -> ExitCode {
@@ -4011,6 +4241,7 @@ fn main() -> ExitCode {
         Command::Verify(args) => cmd_verify(args),
         Command::Subs(args) => cmd_subs(args),
         Command::Chat(args) => cmd_chat(args),
+        Command::Tools(args) => cmd_tools(args),
         Command::Bench(args) => cmd_bench(args),
         Command::Budget(args) => cmd_budget(args),
         Command::Loadbench(args) => cmd_loadbench(args),

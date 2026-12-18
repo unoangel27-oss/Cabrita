@@ -3056,3 +3056,63 @@ fn cli_gate_sin_maestro_es_error_de_uso() {
     ]);
     assert_eq!(code, 2, "clap exige --master o --ids");
 }
+
+#[test]
+fn cli_tools_lista_catalogo_sin_modelo() {
+    let (code, out) = run_cli(&["tools", "--list-tools", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let names: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "leer_fichero",
+            "listar_directorio",
+            "calcular",
+            "inspeccionar_ukj"
+        ]
+    );
+    let (code, out) = run_cli(&["tools", "--list-tools"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("leer_fichero") && out.contains("calcular"),
+        "{out}"
+    );
+    assert!(out.contains("inspeccionar_ukj"), "{out}");
+}
+
+#[test]
+fn cli_tools_sin_modelo_y_contexto_insuficiente_son_exit_2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args(["tools", "--prompt", "hola"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("falta el modelo"), "{err}");
+
+    // Con el fixture tiny-olmoe-continue y --ctx 8 el catálogo de tools no
+    // cabe: error claro de contexto antes de generar, sin pánico ni salida a
+    // medias.
+    let out = Command::new(env!("CARGO_BIN_EXE_cabrita"))
+        .args([
+            "tools",
+            fixture("tiny-olmoe-continue.ukj").to_str().unwrap(),
+            "--prompt",
+            "hola",
+            "--ctx",
+            "8",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("contexto"), "{err}");
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+}

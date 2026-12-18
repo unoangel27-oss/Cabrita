@@ -173,6 +173,11 @@ impl Tokenizer {
         self.eos
     }
 
+    /// El modelo usa la plantilla de chat harmony de gpt-oss.
+    pub fn is_harmony(&self) -> bool {
+        self.harmony
+    }
+
     fn encode_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
         let mut symbols: Vec<String> = chunk
             .as_bytes()

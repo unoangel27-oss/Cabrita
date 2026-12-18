@@ -22,6 +22,7 @@ pub mod schema;
 pub mod server;
 pub mod subs;
 pub mod tokenizer;
+pub mod tools;
 pub mod vulkan;
 pub mod world_store;
 

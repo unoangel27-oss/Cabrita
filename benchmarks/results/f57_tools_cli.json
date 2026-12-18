@@ -4,7 +4,9 @@
   "hardware": {
     "cpu": "AMD Ryzen 7 5825U with Radeon Graphics",
     "cores": "16",
-    "ram_gb": 13.5,
+    "ram_gb": 14.48,
+    "ram_gib": 13.5,
+    "ram_bytes": 14481281024,
     "os": "Linux-6.14.0-37-generic-x86_64-with-glibc2.39"
   },
   "model": {

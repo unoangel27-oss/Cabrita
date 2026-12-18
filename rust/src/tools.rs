@@ -209,8 +209,19 @@ impl ToolRegistry {
         if truncado {
             buf.truncate(max_bytes);
         }
-        let contenido =
-            String::from_utf8(buf).map_err(|_| format!("{ruta:?} no es texto UTF-8 válido"))?;
+        let contenido = match std::str::from_utf8(&buf) {
+            Ok(texto) => texto.to_string(),
+            // Si el corte por bytes cae dentro de un carácter multibyte, se
+            // devuelve el prefijo válido anterior en lugar de rechazar un
+            // fichero UTF-8 válido. Un byte inválido real sí es error.
+            Err(e) if truncado && e.error_len().is_none() => {
+                let valido = &buf[..e.valid_up_to()];
+                std::str::from_utf8(valido)
+                    .map_err(|_| format!("{ruta:?} no es texto UTF-8 válido"))?
+                    .to_string()
+            }
+            Err(_) => return Err(format!("{ruta:?} no es texto UTF-8 válido")),
+        };
         Ok(json!({
             "ruta": self.relative(&path),
             "bytes": file_size,
@@ -1472,6 +1483,56 @@ mod tests {
 
         let unknown = reg.call("inventada", &json!({})).unwrap_err();
         assert!(unknown.contains("desconocida"), "{unknown}");
+    }
+
+    #[test]
+    fn leer_fichero_trunca_utf8_en_limite_de_caracter() {
+        let (dir, reg) = registry_with_files();
+        let texto = "aéíóú ñ — café\n";
+        fs::write(dir.path().join("utf8.txt"), texto).unwrap();
+        for max_bytes in 1..=texto.len() {
+            let out = reg
+                .call(
+                    "leer_fichero",
+                    &json!({"ruta": "utf8.txt", "max_bytes": max_bytes}),
+                )
+                .unwrap_or_else(|e| panic!("max_bytes={max_bytes}: {e}"));
+            let contenido = out["contenido"].as_str().unwrap();
+            assert!(
+                texto.starts_with(contenido),
+                "max_bytes={max_bytes}: {contenido:?}"
+            );
+            assert!(contenido.len() <= max_bytes, "max_bytes={max_bytes}");
+            assert_eq!(out["bytes"].as_u64(), Some(texto.len() as u64));
+            assert_eq!(
+                out["bytes_devueltos"].as_u64(),
+                Some(contenido.len() as u64)
+            );
+            assert_eq!(out["truncado"].as_bool(), Some(max_bytes < texto.len()));
+        }
+
+        let dos = reg
+            .call("leer_fichero", &json!({"ruta": "utf8.txt", "max_bytes": 2}))
+            .unwrap();
+        assert_eq!(dos["contenido"], "a");
+        assert_eq!(dos["bytes_devueltos"].as_u64(), Some(1));
+        assert_eq!(dos["truncado"], true);
+
+        let cuatro = reg
+            .call("leer_fichero", &json!({"ruta": "utf8.txt", "max_bytes": 4}))
+            .unwrap();
+        assert_eq!(cuatro["contenido"], "aé");
+        assert_eq!(cuatro["bytes_devueltos"].as_u64(), Some(3));
+        assert_eq!(cuatro["truncado"], true);
+
+        fs::write(dir.path().join("invalido.dat"), [b'a', 0xff, b'b']).unwrap();
+        let err = reg
+            .call(
+                "leer_fichero",
+                &json!({"ruta": "invalido.dat", "max_bytes": 2}),
+            )
+            .unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[cfg(unix)]

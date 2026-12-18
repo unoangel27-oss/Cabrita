@@ -17,7 +17,7 @@ Instrucción permanente para cualquier agente que trabaje en este repo. Corta, h
 ```bash
 # Rust (desde rust/)
 cargo build --release
-cargo test              # 182 tests: 125 lib + 4 CLI + 53 integración
+cargo test              # 183 tests: 126 lib + 4 CLI + 53 integración
 cargo fmt --check
 
 # Python (desde converter/)
@@ -40,7 +40,7 @@ Binarios: `bin/ukj-convert` (conversor GGUF→UKJ) y `rust/target/release/cabrit
 
 - **Cero push a GitHub sin visto bueno explícito del usuario.** Los pushes los hace @Gestionador; nunca a mano sin aprobación.
 - **`rust/src/gemv.rs` es ajeno e intocable:** está modificado en local y **nunca** se commitea.
-- **Barra de calidad antes de entregar:** `cargo test` en verde (182), `cargo fmt --check` limpio y 54 tests de Python OK. No bajar la barra.
+- **Barra de calidad antes de entregar:** `cargo test` en verde (183), `cargo fmt --check` limpio y 54 tests de Python OK. No bajar la barra.
 - **Unidades decimales:** 1 GB = 1000 MB = 1e6 B. Toda cifra medida lleva fuente y el comando exacto; nada de “idéntico” sin matizar.
 - **Medidas comparativas nuevas con n≥9:** mediana, rango y t de Welch aproximada (dos colas); si el ruido no sostiene la diferencia, no se afirma. Las tablas históricas con n=3 se conservan como tales y no se elevan a afirmación fuerte.
 - **Autoría de commits:** `Issiax <359653852+unoangel27-oss@users.noreply.github.com>` (config global ya puesta). Sin tráiler de coautoría de OpenBot.
@@ -60,7 +60,7 @@ Binarios: `bin/ukj-convert` (conversor GGUF→UKJ) y `rust/target/release/cabrit
 
 ## Avisos útiles
 
-- **13 GB de RAM:** nunca dos modelos gpt-oss (~11,6 GB) a la vez.
+- **14,48 GB de RAM (13,5 GiB):** nunca dos modelos gpt-oss (~11,6 GB) a la vez.
 - Los `.ukj` son gigantes (`out/` ronda los 42 GB) y **no se commitean**: `out/`, `model/`, `site/`, `dist/`, `tools/`, `investigacion/`, `rust/target/` están en `.gitignore`.
 - La sección “Tests” del `README.md` puede estar desactualizada: cuenta el árbol o corre los tests antes de citar cifras.
 - `dist/cabrita.exe` nunca se ejecutó: en esta máquina no hay Windows ni Wine; solo está validado como binario PE32+.

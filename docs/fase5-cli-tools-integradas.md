@@ -17,7 +17,7 @@ cabrita tools <modelo>                      # REPL: /tools para el catálogo, /e
 
 | Herramienta | Argumentos | Qué hace | Límites y errores |
 |---|---|---|---|
-| `leer_fichero` | `ruta` (relativa), `max_bytes` (opcional) | Lee un fichero de texto UTF-8 dentro del directorio de trabajo. Devuelve `ruta`, `bytes` (tamaño real), `bytes_devueltos`, `truncado` y `contenido`. | `max_bytes` por defecto 8 192, máximo 16 384. Error claro si la ruta no existe, es un directorio, no es UTF-8 o escapa de la raíz. |
+| `leer_fichero` | `ruta` (relativa), `max_bytes` (opcional) | Lee un fichero de texto UTF-8 dentro del directorio de trabajo. Devuelve `ruta`, `bytes` (tamaño real), `bytes_devueltos`, `truncado` y `contenido`. El truncado respeta límites de carácter UTF-8. | `max_bytes` por defecto 8 192, máximo 16 384. Error claro si la ruta no existe, es un directorio, no es UTF-8 o escapa de la raíz. |
 | `listar_directorio` | `ruta` (opcional, `"."`), `limite` (opcional) | Lista ficheros y subdirectorios ordenados por nombre. Devuelve `total`, `truncado` y `entradas` con `nombre`, `tipo` y `bytes`. | `limite` por defecto 100, máximo 200. Error si no existe o no es un directorio. |
 | `calcular` | `expresion` | Evalúa aritmética con `+ - * / % ^`, unarios, paréntesis y funciones `sqrt`, `abs`, `min`, `max`; números con punto decimal. | Máximo 256 caracteres. Sin `eval` ni identificadores libres. Error en división/módulo por cero, `sqrt` negativo, función desconocida y resultados no finitos. |
 | `inspeccionar_ukj` | `ruta` (relativa) | Reconoce por magic `UKJ1` / `SUBS`, abre la cabecera sin verificar el payload y resume formato, versión, `model_id`, `payload_bytes`, tensores y subparámetros (`.ukj`) o entradas, roles y ejecución (`.subs`). | Error si el magic es desconocido o el fichero no existe. |
@@ -75,7 +75,8 @@ responder).
 
 ## Evidencia real (gpt-oss-20b)
 
-Equipo: AMD Ryzen 7 5825U (16 hilos), 13,5 GB de RAM, Linux 6.14.
+Equipo: AMD Ryzen 7 5825U (16 hilos), 14,48 GB de RAM (13,5 GiB;
+`free -b`: 14 481 281 024 B), Linux 6.14.
 Modelo: `out/gpt-oss-20b-p8_p.ukj` (11 615 242 616 B, gpt-oss-20b Q4_K_S).
 Build release en CPU, `--expert-cache-mb 3072`, verificación SHA-256 por
 defecto, temperatura 0 y seed 42. Datos en
@@ -130,7 +131,8 @@ con el modelo OLMoE grande.
 
 - `rust/src/tools.rs`: registro, cuatro herramientas, calculadora, parser
   harmony, parser de llamada JSON, bucle `run_tool_agent` con dos protocolos y
-  14 tests unitarios (incluido escape por `..`, ruta absoluta y symlink,
+  15 tests unitarios (incluido truncado UTF-8 en límite de carácter, escape por
+  `..`, ruta absoluta y symlink,
   truncado, errores de herramienta propagados al modelo, llamada mal formada y
   doble canal harmony). El trait `Engine` permite motores simulados en tests y
   `ModelEngine` envuelve el `OlmoeModel` real con KV cache por turno.
